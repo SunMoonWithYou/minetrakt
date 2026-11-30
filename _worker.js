@@ -31,7 +31,7 @@
 // 1. 应用常量、API 端点、主题与静态资源
 // ---------------------------------------------------------------------------
 // 应用版本号（同时作为 JS/CSS 缓存破坏参数）
-const APP_VERSION = "26.11.24-1";
+const APP_VERSION = "26.11.30-2.0";
 const APP_JS_VERSION = APP_VERSION;
 const APP_CSS_VERSION = APP_VERSION;
 
@@ -760,11 +760,20 @@ function consumeRetryAfter(r, userKey) {
 const TRAKT_CD_KV_GLOBAL = "sys:trakt:cd:g";
 const TRAKT_CD_KV_USER = "sys:trakt:cd:u:";
 const TRAKT_CD_KV_CHECK_GAP_MS = 20000;
+// 全局冷却 key 全站共享同一份值，isolate 内缓存 60 秒即可，
+// 不必每个请求都读一遍 KV（读命中边缘缓存也照样计费）。
+const TRAKT_CD_GLOBAL_MEM_TTL_MS = 60000;
+const __traktCdGlobalMem = { until: 0, checkedAt: 0 };
 const __traktCdKvChecked = new Map();
 
 function kvPutCooldown(key, untilTs) {
   const env = __sharedEnvRef;
   try {
+    // 本 isolate 刚写入的值直接进内存副本，其他请求 60 秒内不再读 KV
+    if (key === TRAKT_CD_KV_GLOBAL) {
+      __traktCdGlobalMem.until = untilTs;
+      __traktCdGlobalMem.checkedAt = Date.now();
+    }
     if (!env || !env.TMDB_CACHE || typeof env.TMDB_CACHE.put !== "function")
       return;
     const ttlSec = Math.ceil((untilTs - Date.now()) / 1000) + 5;
@@ -775,7 +784,15 @@ function kvPutCooldown(key, untilTs) {
   } catch {}
 }
 
-async function syncTraktCooldownFromKV(env, userKey) {
+function traktCdApplyGlobalMem(uk, now) {
+  const g = __traktCdGlobalMem.until;
+  if (g > now) {
+    const cur = __traktRateLimitByUser.get(uk) || 0;
+    if (g > cur) __traktRateLimitByUser.set(uk, g);
+  }
+}
+
+async function syncTraktCooldownFromKV(env, userKey, ctx) {
   const uk = userKey || "__anon__";
   try {
     if (isTraktRateLimited(uk)) return traktRateLimitedRemaining(uk);
@@ -783,19 +800,41 @@ async function syncTraktCooldownFromKV(env, userKey) {
     if (!env || !env.TMDB_CACHE || typeof env.TMDB_CACHE.get !== "function")
       return 0;
     const now = Date.now();
+    traktCdApplyGlobalMem(uk, now);
     if (now - (__traktCdKvChecked.get(uk) || 0) < TRAKT_CD_KV_CHECK_GAP_MS)
       return traktRateLimitedRemaining(uk);
     __traktCdKvChecked.set(uk, now);
-    const vals = await Promise.all([
-      env.TMDB_CACHE.get(TRAKT_CD_KV_GLOBAL).catch(() => null),
+    const st = reqKvStat(ctx);
+    // 全局 key 每 isolate 60 秒最多读一次；用户 key 仍按 20 秒节流。
+    const needGlobal =
+      !__traktCdGlobalMem.checkedAt ||
+      now - __traktCdGlobalMem.checkedAt >= TRAKT_CD_GLOBAL_MEM_TTL_MS;
+    if (needGlobal) __traktCdGlobalMem.checkedAt = now;
+    const [gv, uv] = await Promise.all([
+      needGlobal
+        ? env.TMDB_CACHE.get(TRAKT_CD_KV_GLOBAL).catch(() => null)
+        : Promise.resolve(undefined),
       env.TMDB_CACHE.get(TRAKT_CD_KV_USER + uk).catch(() => null),
     ]);
-    for (const v of vals) {
-      const until = parseInt(String(v || ""), 10);
-      if (!Number.isFinite(until) || until <= now) continue;
-
+    kvMarkUp();
+    if (st) {
+      st.read += needGlobal ? 2 : 1;
+      if (needGlobal) {
+        if (gv == null) st.miss++;
+        else st.hit++;
+      }
+      if (uv == null) st.miss++;
+      else st.hit++;
+    }
+    if (needGlobal) {
+      const gUntil = parseInt(String(gv || ""), 10);
+      __traktCdGlobalMem.until = Number.isFinite(gUntil) ? gUntil : 0;
+      traktCdApplyGlobalMem(uk, now);
+    }
+    const uUntil = parseInt(String(uv || ""), 10);
+    if (Number.isFinite(uUntil) && uUntil > now) {
       const cur = __traktRateLimitByUser.get(uk) || 0;
-      if (until > cur) __traktRateLimitByUser.set(uk, until);
+      if (uUntil > cur) __traktRateLimitByUser.set(uk, uUntil);
     }
     return traktRateLimitedRemaining(uk);
   } catch {
@@ -1199,7 +1238,9 @@ function kvReadOpts(key, env) {
   return { type: "json", cacheTtl: ttl };
 }
 
-const ENRICH_BUCKETS = 4;
+// 桶数从 4 提到 16：降低多 isolate 并发 read-modify-write 的覆盖冲突概率，
+// 同时缩小单桶体积（每次脏桶整桶重写，桶越小写越便宜）。
+const ENRICH_BUCKETS = 16;
 const ENRICH_BUCKET_TTL = 86400 * 14;
 const ENRICH_BUCKET_MAX = 500;
 const ENRICH_BATCH_MAX = 20;
@@ -1297,15 +1338,25 @@ function singleFlight(key, fn) {
 // 9. KV 读取（含边缘缓存 TTL、故障降级）
 //    读失败时标记降级，短时间内不再打 KV
 // ---------------------------------------------------------------------------
-async function kvGetJSON(env, key, memOnly) {
+async function kvGetJSON(env, key, memOnly, ctx) {
   if (memOnly) return undefined;
   if (!env.TMDB_CACHE || kvIsDown()) return KV_ERR;
+  const kvStat = reqKvStat(ctx);
   try {
     const v = await env.TMDB_CACHE.get(key, kvReadOpts(key, env));
     kvMarkUp();
+    if (kvStat) {
+      kvStat.read++;
+      if (v === null || v === undefined) kvStat.miss++;
+      else kvStat.hit++;
+    }
     return v === null || v === undefined ? KV_MISS : v;
   } catch (e) {
     kvMarkDown(e);
+    if (kvStat) {
+      kvStat.read++;
+      kvStat.err++;
+    }
     return KV_ERR;
   }
 }
@@ -1411,6 +1462,9 @@ function kvPutJSON(
     expirationTtl: Math.min(86400 * 30, Math.max(60, logicalTtl + staleRet)),
   };
   const now = Date.now();
+  // 真正会落 KV 的写（含合并后的写）在这里计数一次，避免各调用点重复/漏计。
+  const kvStat = reqKvStat(ctx);
+  if (kvStat) kvStat.write++;
   if (KV_WRITE_MIN_GAP_MS > 0) {
     const last = __kvLastPut.get(key) || 0;
     if (last && now - last < KV_WRITE_MIN_GAP_MS) {
@@ -1503,6 +1557,7 @@ function reqKvStat(ctx) {
       hit: 0,
       miss: 0,
       write: 0,
+      del: 0,
       err: 0,
       dedup: 0,
       ratelimit: 0,
@@ -1533,6 +1588,7 @@ function flushKvStats(request, env, ctx) {
       hit: s.hit | 0,
       miss: s.miss | 0,
       write: s.write | 0,
+      del: s.del | 0,
       err: s.err | 0,
       dedup: s.dedup | 0,
       ratelimit: s.ratelimit | 0,
@@ -1553,6 +1609,7 @@ function flushKvStats(request, env, ctx) {
             line.hit,
             line.miss,
             line.write,
+            line.del,
             line.err,
             line.dedup,
             line.ratelimit,
@@ -1710,7 +1767,6 @@ async function cachedJSON(
     const nowMs = Date.now();
 
     const nowWts = unchanged ? prevWts || wts : nowMs;
-    if (kvStat) kvStat.write++;
     const putP = kvPutJSON(
       env,
       ctx,
@@ -1755,8 +1811,15 @@ async function cachedJSON(
   async function tryLastGood() {
     if (!lastGoodKey || !env || !env.TMDB_CACHE || kvIsDown())
       return { found: false };
+    const st = reqKvStat(ctx);
     try {
       const lg = await env.TMDB_CACHE.get(lastGoodKey, { type: "json" });
+      kvMarkUp();
+      if (st) {
+        st.read++;
+        if (lg == null) st.miss++;
+        else st.hit++;
+      }
       if (lg && !lg.miss) {
         const v = lg.data !== undefined ? lg.data : lg;
         if (!__isErrorPayload(v)) return { found: true, val: v, raw: lg };
@@ -1777,12 +1840,21 @@ async function cachedJSON(
     __lgSig.set(guardKey, sig);
     kvPutJSON(env, ctx, lastGoodKey, { data }, LAST_GOOD_KV_TTL, false);
   }
-  async function fallbackChain() {
+  async function fallbackChain(knownMiss) {
     const old = tryOldNormal();
     if (old.found) return { found: true, val: old.val };
-    if (env && env.TMDB_CACHE && !kvIsDown()) {
+    // knownMiss=true 表示本次请求刚读过该 key 且确定不存在，
+    // 毫秒级窗口内重读大概率还是 miss，省一次真实 KV 读。
+    if (!knownMiss && env && env.TMDB_CACHE && !kvIsDown()) {
+      const st = reqKvStat(ctx);
       try {
         const kvStale = await env.TMDB_CACHE.get(key, { type: "json" });
+        kvMarkUp();
+        if (st) {
+          st.read++;
+          if (kvStale == null) st.miss++;
+          else st.hit++;
+        }
         if (kvStale && !kvStale.miss) {
           const v = kvStale.data !== undefined ? kvStale.data : kvStale;
           if (!__isErrorPayload(v)) {
@@ -1796,7 +1868,12 @@ async function cachedJSON(
             return { found: true, val: v };
           }
         }
-      } catch {}
+      } catch {
+        if (st) {
+          st.read++;
+          st.err++;
+        }
+      }
     }
     const lg = await tryLastGood();
     if (lg.found) {
@@ -1826,14 +1903,24 @@ async function cachedJSON(
         if (!__isErrorPayload(data)) {
           let prevHint = null;
           if (!memOnly && env && env.TMDB_CACHE && !kvIsDown()) {
+            const st = reqKvStat(ctx);
             try {
               const raw = await env.TMDB_CACHE.get(key, kvReadOpts(key, env));
               kvMarkUp();
+              if (st) {
+                st.read++;
+                if (raw == null) st.miss++;
+                else st.hit++;
+              }
               if (raw && typeof raw === "object" && !raw.miss) {
                 prevHint = raw;
               }
             } catch (e) {
               kvMarkDown(e);
+              if (st) {
+                st.read++;
+                st.err++;
+              }
             }
           }
           const liveAge = await writeFresh(data, {
@@ -1913,13 +2000,7 @@ async function cachedJSON(
     return mem;
   }
   return singleFlight(key, async () => {
-    const cached = await kvGetJSON(env, key, memOnly);
-    if (kvStat) {
-      kvStat.read++;
-      if (cached === KV_MISS) kvStat.miss++;
-      else if (cached === KV_ERR) kvStat.err++;
-      else kvStat.hit++;
-    }
+    const cached = await kvGetJSON(env, key, memOnly, ctx);
     if (cached !== undefined && cached !== KV_MISS && cached !== KV_ERR) {
       if (!__isErrorPayload(unwrapVal(cached))) {
         kvMemStaleSet(
@@ -1961,7 +2042,7 @@ async function cachedJSON(
       markSource(false, null, liveAge);
       return unwrap ? data : { data };
     }
-    const fb = await fallbackChain();
+    const fb = await fallbackChain(cached === KV_MISS);
     if (fb.found) return unwrap ? fb.val : { data: fb.val };
 
     const coolingNow = userKey ? isTraktRateLimited(userKey) : false;
@@ -2791,7 +2872,7 @@ async function traktSyncAction(
   if (!A.ok) return A.response;
   const { auth, headers, needsCookieUpdate, userKey } = A;
 
-  await syncTraktCooldownFromKV(env, userKey);
+  await syncTraktCooldownFromKV(env, userKey, ctx);
   if (isTraktRateLimited(userKey)) {
     const cooling = traktRateLimitedRemaining(userKey);
     const source = traktRateLimitedSource(userKey);
@@ -3230,6 +3311,8 @@ async function handleLogout(request, env, ctx) {
             ? TOKEN_SHARED_PREFIX + auth.trakt_id
             : null,
         ].filter(Boolean);
+        const st = reqKvStat(ctx);
+        if (st) st.del += fixedKeys.length;
         const p = Promise.all(
           fixedKeys.map((k) => env.TMDB_CACHE.delete(k).catch(() => {})),
         );
@@ -3309,17 +3392,28 @@ function readAuth(request) {
 const TOKEN_EARLY_REFRESH_MS = 24 * 3600 * 1000;
 const TOKEN_SHARED_PREFIX = "tk:u:";
 
-async function readSharedToken(env, traktId) {
+async function readSharedToken(env, traktId, ctx) {
   if (!traktId || !env || !env.TMDB_CACHE || kvIsDown()) return null;
+  const st = reqKvStat(ctx);
   try {
     const raw = await env.TMDB_CACHE.get(TOKEN_SHARED_PREFIX + traktId, {
       type: "json",
     });
+    kvMarkUp();
+    if (st) {
+      st.read++;
+      if (raw == null) st.miss++;
+      else st.hit++;
+    }
     if (!raw || raw.miss) return null;
     const v = raw.data !== undefined ? raw.data : raw;
     if (!v || !v.access_token) return null;
     return v;
   } catch {
+    if (st) {
+      st.read++;
+      st.err++;
+    }
     return null;
   }
 }
@@ -3328,7 +3422,9 @@ async function writeSharedToken(env, ctx, traktId, t) {
   if (!traktId || !env || !env.TMDB_CACHE || kvIsDown()) return;
   try {
     const left = Math.ceil((Number(t.expires_at) - Date.now()) / 1000);
-    if (!Number.isFinite(left) || left < 120) return;
+    if (!left || !Number.isFinite(left) || left < 120) return;
+    const st = reqKvStat(ctx);
+    if (st) st.write++;
     await env.TMDB_CACHE.put(
       TOKEN_SHARED_PREFIX + traktId,
       JSON.stringify({ data: t, _ts: Date.now() }),
@@ -3346,7 +3442,7 @@ async function refreshIfNeeded(auth, env, ctx) {
 
   // 先看是否已经有别的请求 / 别的 isolate 换好了新 token。
   // refresh_token 一次性，能复用就绝不再刷第二次。
-  const shared = await readSharedToken(env, auth.trakt_id);
+  const shared = await readSharedToken(env, auth.trakt_id, ctx);
   if (shared && Number(shared.expires_at) - Date.now() > 5 * 60_000) {
     __badTokens.delete(String(auth.access_token || "").slice(0, 24));
     return {
@@ -3389,7 +3485,7 @@ async function refreshIfNeeded(auth, env, ctx) {
       // 4xx = refresh_token 已被轮换或用户在 Trakt 侧撤销授权，重试无意义。
       // 先再读一次共享副本（可能刚才另一个请求刚好换成功了）。
       if (res.status >= 400 && res.status < 500) {
-        const again = await readSharedToken(env, auth.trakt_id);
+        const again = await readSharedToken(env, auth.trakt_id, ctx);
         if (again && Number(again.expires_at) > Date.now() + 60_000) {
           __badTokens.delete(String(auth.access_token || "").slice(0, 24));
           return {
@@ -3487,10 +3583,23 @@ async function getStableUserId(
   const rt = auth.refresh_token ? String(auth.refresh_token) : "";
   const at = auth.access_token ? String(auth.access_token) : "";
   const memKey = rt ? CK.uidRt(rt.slice(0, 32)) : CK.uidAt(at.slice(0, 24));
+  // 先查 isolate 内存：命中真实 uid（纯数字或 s:slug）就免去一次 KV 读。
+  // 伪 id（r…/a…前缀）不能当映射用，跳过，继续走 KV。
+  const memStale = kvMemStaleGet(memKey);
+  if (memStale && memStale.data != null) {
+    const uid0 = String(memStale.data);
+    if (/^\d+$/.test(uid0) || uid0.startsWith("s:")) return uid0;
+  }
   if (env && env.TMDB_CACHE) {
+    const st = reqKvStat(ctx);
     try {
       const raw = await env.TMDB_CACHE.get(memKey, kvReadOpts(memKey, env));
       kvMarkUp();
+      if (st) {
+        st.read++;
+        if (raw == null) st.miss++;
+        else st.hit++;
+      }
       if (raw != null) {
         const uid = String(
           typeof raw === "object" && raw.data != null ? raw.data : raw,
@@ -3502,6 +3611,10 @@ async function getStableUserId(
       }
     } catch (e) {
       kvMarkDown(e);
+      if (st) {
+        st.read++;
+        st.err++;
+      }
     }
   }
   if (isTraktRateLimited(rt || at)) {
@@ -3528,14 +3641,19 @@ async function getStableUserId(
 
         try {
           if (env && env.TMDB_CACHE && typeof env.TMDB_CACHE.put === "function") {
+            const st = reqKvStat(ctx);
+            if (st) st.write++;
             env.TMDB_CACHE.put(memKey, JSON.stringify(uid), {
               expirationTtl: 86400 * 30,
             }).catch(() => {});
           }
         } catch {}
-        if (rt) {
+        // memKey 本身就是 uidRt 时不再重复写同一个 key（原来会双写）
+        if (rt && memKey !== CK.uidRt(rt.slice(0, 32))) {
           try {
             if (env && env.TMDB_CACHE && typeof env.TMDB_CACHE.put === "function") {
+              const st = reqKvStat(ctx);
+              if (st) st.write++;
               env.TMDB_CACHE.put(CK.uidRt(rt.slice(0, 32)), JSON.stringify(uid), {
                 expirationTtl: 86400 * 30,
               }).catch(() => {});
@@ -3628,10 +3746,28 @@ function buildProfileCookie(profile) {
 async function getWatchlistVersion(env, ctx, userKey) {
   if (!userKey) return "0";
   const key = CK.watchlistVersion(userKey);
+  // isolate 内存优先，命中省一次 KV 读。
+  // 只信 60 秒内的副本：版本号是写操作改变的，跨 isolate 的旧副本
+  // 若被长期复用会导致待看列表拿到过期版本 key、看不到新变更。
+  const memStale = kvMemStaleGet(key);
+  if (
+    memStale &&
+    memStale.data != null &&
+    Date.now() - (memStale.ts || 0) < 60000
+  ) {
+    const mv = String(memStale.data);
+    if (mv && mv !== "0") return mv;
+  }
   if (!env || !env.TMDB_CACHE || kvIsDown()) return "0";
+  const st = reqKvStat(ctx);
   try {
     const raw = await env.TMDB_CACHE.get(key, kvReadOpts(key, env));
     kvMarkUp();
+    if (st) {
+      st.read++;
+      if (raw == null) st.miss++;
+      else st.hit++;
+    }
     if (raw == null) return "0";
     const v = String(
       typeof raw === "object" && raw.data != null ? raw.data : raw,
@@ -3639,6 +3775,10 @@ async function getWatchlistVersion(env, ctx, userKey) {
     return v || "0";
   } catch (e) {
     kvMarkDown(e);
+    if (st) {
+      st.read++;
+      st.err++;
+    }
     return "0";
   }
 }
@@ -3648,9 +3788,16 @@ function invalidateWatchlistCache(env, ctx, userKey) {
     const verKey = CK.watchlistVersion(userKey);
     const bump = (async () => {
       let cur = 0;
+      const st = reqKvStat(ctx);
       if (!kvIsDown()) {
         try {
           const raw = await env.TMDB_CACHE.get(verKey, { type: "json" });
+          kvMarkUp();
+          if (st) {
+            st.read++;
+            if (raw == null) st.miss++;
+            else st.hit++;
+          }
           if (raw != null) {
             const n =
               typeof raw === "object" && raw.data != null
@@ -3658,9 +3805,12 @@ function invalidateWatchlistCache(env, ctx, userKey) {
                 : Number(raw);
             if (Number.isFinite(n)) cur = n;
           }
-          kvMarkUp();
         } catch (e) {
           kvMarkDown(e);
+          if (st) {
+            st.read++;
+            st.err++;
+          }
         }
       }
 
@@ -3669,6 +3819,7 @@ function invalidateWatchlistCache(env, ctx, userKey) {
       kvRemember(verKey, payload);
       if (!kvIsDown()) {
         try {
+          if (st) st.write++;
           await env.TMDB_CACHE.put(verKey, JSON.stringify(payload), {
             expirationTtl: 86400 * 30,
           });
@@ -3693,6 +3844,8 @@ function markProgressDirty(env, ctx, userKey, showId) {
     return Promise.resolve();
   const key = progressDirtyKey(userKey, showId);
   __kvMemStale.delete(key);
+  const st = reqKvStat(ctx);
+  if (st) st.write++;
   const p = env.TMDB_CACHE.put(
     key,
     JSON.stringify({ data: Date.now(), _ts: Date.now() }),
@@ -3702,7 +3855,7 @@ function markProgressDirty(env, ctx, userKey, showId) {
   return p;
 }
 
-async function progressDirtyAt(env, userKey, showId) {
+async function progressDirtyAt(env, userKey, showId, ctx) {
   if (
     !userKey ||
     (showId !== undefined && !showId) ||
@@ -3711,14 +3864,25 @@ async function progressDirtyAt(env, userKey, showId) {
     kvIsDown()
   )
     return 0;
+  const st = reqKvStat(ctx);
   try {
     const raw = await env.TMDB_CACHE.get(progressDirtyKey(userKey, showId), {
       type: "json",
     });
+    kvMarkUp();
+    if (st) {
+      st.read++;
+      if (raw == null) st.miss++;
+      else st.hit++;
+    }
     if (!raw || raw.miss) return 0;
     const v = raw.data !== undefined ? raw.data : raw;
     return Number(v) || 0;
   } catch {
+    if (st) {
+      st.read++;
+      st.err++;
+    }
     return 0;
   }
 }
@@ -3728,6 +3892,8 @@ function clearProgressDirty(env, ctx, userKey, showId) {
     return;
   const key = progressDirtyKey(userKey, showId);
   __kvMemStale.delete(key);
+  const st = reqKvStat(ctx);
+  if (st) st.del++;
   const p = env.TMDB_CACHE.delete(key).catch(() => {});
   if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(p);
 }
@@ -3982,18 +4148,28 @@ const IMG_MAP_KV_TTL = 86400 * 14;
 const IMG_MAP_MIN_PUT_INTERVAL_MS = 10 * 60 * 1000;
 const __IMG_MAP_LAST_PUT = new Map();
 
-async function loadImageMap(env, key) {
+async function loadImageMap(env, key, ctx) {
   if (!key) return {};
   if (!env || !env.TMDB_CACHE || kvIsDown()) return {};
+  const st = reqKvStat(ctx);
   try {
     const raw = await env.TMDB_CACHE.get(key, kvReadOpts(key, env));
     kvMarkUp();
+    if (st) {
+      st.read++;
+      if (raw == null) st.miss++;
+      else st.hit++;
+    }
     const v = raw && raw.data !== undefined ? raw.data : raw;
     const out = v && typeof v === "object" && !Array.isArray(v) ? v : {};
     kvRemember(key, { data: out, _ts: (raw && raw._ts) || Date.now() });
     return out;
   } catch (e) {
     kvMarkDown(e);
+    if (st) {
+      st.read++;
+      st.err++;
+    }
     const out = {};
     kvRemember(key, { data: out, _ts: Date.now() });
     return out;
@@ -4020,6 +4196,8 @@ function saveImageMap(env, ctx, key, map) {
       if (k) __IMG_MAP_LAST_PUT.delete(k);
     }
   }
+  const st = reqKvStat(ctx);
+  if (st) st.write++;
   const p = env.TMDB_CACHE.put(key, JSON.stringify(payload), {
     expirationTtl: Math.min(86400 * 30, IMG_MAP_KV_TTL + KV_STALE_RETENTION),
   })
@@ -4608,7 +4786,7 @@ async function attachContinueStillsForPlayback(
   const maxFetch =
     opts.maxFetch != null ? Math.max(0, Number(opts.maxFetch) || 0) : 20;
   const imgKey = CK.pbImages(userKey || "anon");
-  const imgMap = await loadImageMap(env, imgKey);
+  const imgMap = await loadImageMap(env, imgKey, ctx);
   const normalized = [];
   for (const entry of list) {
     if (!entry) continue;
@@ -4761,7 +4939,7 @@ async function attachEntityPosters(list, env, ctx, imgKey, maxFetch = 30) {
   if (!env || !Array.isArray(list) || !list.length) return list;
   if (!env.TMDB_API_KEY) return list;
   const limit = maxFetch != null ? Math.max(0, Number(maxFetch) || 0) : 30;
-  const map = await loadImageMap(env, imgKey);
+  const map = await loadImageMap(env, imgKey, ctx);
   let dirty = false;
   const jobs = [];
   for (const item of list) {
@@ -4815,7 +4993,7 @@ async function attachWatchlistStills(list, env, ctx, userKey, opts = {}) {
       ? Math.max(0, Number(opts.maxFetch) || 0)
       : WATCHLIST_PAGE_SIZE;
   const imgKey = CK.wlImages(userKey || "anon");
-  const imgMap = await loadImageMap(env, imgKey);
+  const imgMap = await loadImageMap(env, imgKey, ctx);
   let dirty = false;
   if (env.TMDB_API_KEY) {
     const posterJobs = [];
@@ -5027,7 +5205,14 @@ async function getBoardRaw(
         let prevEtag = null;
         try {
           if (env && env.TMDB_CACHE) {
+            const st = reqKvStat(ctx);
             const ev = await env.TMDB_CACHE.get(etagKey);
+            kvMarkUp();
+            if (st) {
+              st.read++;
+              if (ev == null) st.miss++;
+              else st.hit++;
+            }
             if (ev) prevEtag = ev;
           }
         } catch {}
@@ -5046,6 +5231,8 @@ async function getBoardRaw(
         const etag = r.headers.get("ETag") || r.headers.get("etag");
         if (etag && env && env.TMDB_CACHE) {
           try {
+            const st = reqKvStat(ctx);
+            if (st) st.write++;
             env.TMDB_CACHE.put(etagKey, etag, { expirationTtl: ttl || 86400 }).catch(() => {});
           } catch {}
         }
@@ -5831,7 +6018,7 @@ async function fetchPlatformDiscover(plat, media, page, env) {
 async function loadPlatformPreviews(env, ctx, force) {
   const cacheKey = CK.platformPreviews;
   if (!force) {
-    const raw = await kvGetJSON(env, cacheKey, false);
+    const raw = await kvGetJSON(env, cacheKey, false, ctx);
     if (raw && raw !== KV_MISS && raw !== KV_ERR) {
       const v = raw.data !== undefined ? raw.data : raw;
       if (v && v.items && typeof v.items === "object") return v.items;
@@ -6258,8 +6445,14 @@ async function getWatchlist(
   if (env.TMDB_CACHE && !kvIsDown()) {
     try {
       const lgKey = CK.lastGood.watchlist(prefix, sort);
+      const st = reqKvStat(ctx);
       const raw = await env.TMDB_CACHE.get(lgKey, kvReadOpts(lgKey, env));
       kvMarkUp();
+      if (st) {
+        st.read++;
+        if (raw == null) st.miss++;
+        else st.hit++;
+      }
       if (raw != null) {
         const v =
           typeof raw === "object" && raw.data !== undefined ? raw.data : raw;
@@ -6922,6 +7115,8 @@ async function handleMarkSeasonWatched(request, env, ctx) {
   } catch {}
   const seasonKey = CK.season(showId, season);
   if (env && env.TMDB_CACHE) {
+    const st = reqKvStat(ctx);
+    if (st) st.del++;
     const p = env.TMDB_CACHE.delete(seasonKey).catch(() => {});
     if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(p);
     await p;
@@ -7266,13 +7461,25 @@ async function __loadLifetimeStats(env, ctx, userKey, headers) {
   } catch {}
   try {
     if (env && env.TMDB_CACHE && !kvIsDown()) {
+      const st = reqKvStat(ctx);
       const raw = await env.TMDB_CACHE.get(statsKey, { type: "json" });
+      kvMarkUp();
+      if (st) {
+        st.read++;
+        if (raw == null) st.miss++;
+        else st.hit++;
+      }
       if (raw && !raw.miss) {
         const v = raw.data !== undefined ? raw.data : raw;
         const p = __pickLifetimeStats(v);
         if (p) return p;
       }
       const lg = await env.TMDB_CACHE.get("lg:stats:" + userKey, { type: "json" });
+      if (st) {
+        st.read++;
+        if (lg == null) st.miss++;
+        else st.hit++;
+      }
       if (lg && !lg.miss) {
         const v = lg.data !== undefined ? lg.data : lg;
         const p = __pickLifetimeStats(v);
@@ -7641,7 +7848,6 @@ function assetPreloadLinkHeader() {
   return [
     `</app.css?v=${APP_CSS_VERSION}>; rel=preload; as=style`,
     `</app.js?v=${APP_JS_VERSION}>; rel=preload; as=script`,
-    "<https://image.tmdb.org>; rel=preconnect",
   ].join(", ");
 }
 
@@ -7682,7 +7888,7 @@ function streamHomeShell(initialDetail, profileHint) {
       try {
         controller.enqueue(
           enc.encode(
-            `<!DOCTYPE html><html lang="zh-CN" data-theme="dark"><head>${commonHeadMeta()}<link rel="preload" href="/app.css?v=${APP_CSS_VERSION}" as="style" fetchpriority="high"><link rel="modulepreload" href="/app.js?v=${APP_JS_VERSION}" fetchpriority="high"><link rel="stylesheet" href="/app.css?v=${APP_CSS_VERSION}"><style>${splashCriticalCss()}</style><script>window.__splashT0=Date.now();window.__splashHidden=false;window.__primaryBootP=null;try{window.__primaryBootP=fetch('/api/home-data?part=playback',{credentials:'same-origin',cache:'no-store'}).then(function(r){if(r.status===401){location.href='/login';return null;}if(!r.ok)throw new Error('HTTP '+r.status);return r.json();}).then(function(d){window.__primaryBoot=d;return d;}).catch(function(){return null;});}catch(e){}window.__metaBootP=null;try{window.__metaBootP=fetch('/api/home-data?part=meta',{credentials:'same-origin',cache:'no-store'}).then(function(r){if(!r.ok)return null;return r.json();}).catch(function(){return null;});}catch(e){}</script></head><body style="background:var(--bg-solid,#000000);margin:0;min-height:100vh;min-height:100dvh">${renderSplash()}`,
+            `<!DOCTYPE html><html lang="zh-CN" data-theme="dark"><head>${commonHeadMeta()}<link rel="preconnect" href="https://walter.trakt.tv"><link rel="dns-prefetch" href="https://walter.trakt.tv"><link rel="preload" href="/app.css?v=${APP_CSS_VERSION}" as="style" fetchpriority="high" onload="this.onload=null;this.rel='stylesheet'"><link rel="preload" href="/app.js?v=${APP_JS_VERSION}" as="script" fetchpriority="high"><noscript><link rel="stylesheet" href="/app.css?v=${APP_CSS_VERSION}"></noscript><style>${splashCriticalCss()}</style><script>window.__splashT0=Date.now();window.__splashHidden=false;window.__primaryBootP=null;try{window.__primaryBootP=fetch('/api/home-data?part=playback',{credentials:'same-origin',cache:'no-store'}).then(function(r){if(r.status===401){location.href='/login';return null;}if(!r.ok)throw new Error('HTTP '+r.status);return r.json();}).then(function(d){window.__primaryBoot=d;return d;}).catch(function(){return null;});}catch(e){}window.__metaBootP=null;try{window.__metaBootP=fetch('/api/home-data?part=meta',{credentials:'same-origin',cache:'no-store'}).then(function(r){if(!r.ok)return null;return r.json();}).catch(function(){return null;});}catch(e){}</script></head><body style="background:var(--bg-solid,#000000);margin:0;min-height:100vh;min-height:100dvh">${renderSplash()}`,
           ),
         );
         controller.enqueue(
@@ -7787,7 +7993,7 @@ async function __activityDiffers(headers, env, ctx, userKey) {
   try {
     const cur = await getUserActivitySig(headers, env, ctx, userKey);
     if (!cur || !cur.sig) return false;
-    const syncState = await readSyncState(env, userKey);
+    const syncState = await readSyncState(env, userKey, ctx);
 
     const lastWatched =
       syncState && typeof syncState.watchedAt === "string"
@@ -7904,12 +8110,18 @@ async function getDroppedShowIds(headers, env, ctx, userKey) {
 }
 const USER_STATE_KV_TTL = 300;
 
-async function readSyncState(env, userKey) {
+async function readSyncState(env, userKey, ctx) {
   const key = CK.syncState(userKey);
   if (env && env.TMDB_CACHE && !kvIsDown()) {
+    const st = reqKvStat(ctx);
     try {
       const raw = await env.TMDB_CACHE.get(key, kvReadOpts(key, env));
       kvMarkUp();
+      if (st) {
+        st.read++;
+        if (raw == null) st.miss++;
+        else st.hit++;
+      }
       if (raw && !raw.miss) {
         const v = raw.data !== undefined ? raw.data : raw;
         if (v && typeof v === "object" && !Array.isArray(v)) {
@@ -7919,6 +8131,10 @@ async function readSyncState(env, userKey) {
       }
     } catch (e) {
       kvMarkDown(e);
+      if (st) {
+        st.read++;
+        st.err++;
+      }
     }
   }
   return null;
@@ -7930,13 +8146,23 @@ async function writeSyncState(env, ctx, userKey, patch, persist = true) {
   const key = CK.syncState(userKey);
   let prev = {};
   if (env && env.TMDB_CACHE && !kvIsDown()) {
+    const st = reqKvStat(ctx);
     try {
       const raw = await env.TMDB_CACHE.get(key, kvReadOpts(key, env));
       kvMarkUp();
+      if (st) {
+        st.read++;
+        if (raw == null) st.miss++;
+        else st.hit++;
+      }
       const v = raw && raw.data !== undefined ? raw.data : raw;
       if (v && typeof v === "object" && !Array.isArray(v)) prev = v;
     } catch (e) {
       kvMarkDown(e);
+      if (st) {
+        st.read++;
+        st.err++;
+      }
     }
   }
   const next = { ...prev, ...(patch || {}) };
@@ -8076,6 +8302,8 @@ function safeDeleteKvKeys(env, ctx, keys) {
     dropInflight(k);
   }
   if (!env || !env.TMDB_CACHE) return Promise.resolve();
+  const st = reqKvStat(ctx);
+  if (st) st.del += list.length;
   const p = Promise.allSettled(list.map((k) => env.TMDB_CACHE.delete(k)))
     .then(() => kvMarkUp())
     .catch((e) => {
@@ -8212,7 +8440,7 @@ async function getWatchedEpisodeIds(headers, env, ctx, userKey, force = false) {
 
   let pending = null;
   try {
-    pending = await readPendingWatched(env, userKey);
+    pending = await readPendingWatched(env, userKey, ctx);
   } catch {}
   if (!raw) {
     const fallback = __lastWatchedEp.get(userKey || "anon");
@@ -8285,7 +8513,14 @@ async function patchWatchedEpisodes(env, ctx, userKey, ops = {}) {
   if (!add.length && !remove.length && !ops.byShowAdd) return;
   const key = CK.watchedEpisodes(userKey);
   try {
+    const st = reqKvStat(ctx);
     const raw = await env.TMDB_CACHE.get(key, { type: "json" });
+    kvMarkUp();
+    if (st) {
+      st.read++;
+      if (raw == null) st.miss++;
+      else st.hit++;
+    }
     let d =
       raw && !raw.miss
         ? raw.data !== undefined
@@ -8328,16 +8563,23 @@ function pendingWatchedKey(userKey) {
 }
 async function rememberPendingWatched(env, ctx, userKey, ops = {}) {
   if (!userKey || !env || !env.TMDB_CACHE || kvIsDown()) return;
-  try {
-    const key = pendingWatchedKey(userKey);
-    let cur = { ids: [], byShow: {}, at: Date.now() };
     try {
-      const raw = await env.TMDB_CACHE.get(key, { type: "json" });
-      if (raw && !raw.miss) {
-        const d = raw.data !== undefined ? raw.data : raw;
-        if (d && typeof d === "object") cur = { ...cur, ...d };
-      }
-    } catch {}
+      const key = pendingWatchedKey(userKey);
+      let cur = { ids: [], byShow: {}, at: Date.now() };
+      const st = reqKvStat(ctx);
+      try {
+        const raw = await env.TMDB_CACHE.get(key, { type: "json" });
+        kvMarkUp();
+        if (st) {
+          st.read++;
+          if (raw == null) st.miss++;
+          else st.hit++;
+        }
+        if (raw && !raw.miss) {
+          const d = raw.data !== undefined ? raw.data : raw;
+          if (d && typeof d === "object") cur = { ...cur, ...d };
+        }
+      } catch {}
     const idSet = new Set((cur.ids || []).map(Number).filter(Number.isFinite));
     for (const id of ops.add || []) idSet.add(Number(id));
     for (const id of ops.remove || []) idSet.delete(Number(id));
@@ -8360,6 +8602,7 @@ async function rememberPendingWatched(env, ctx, userKey, ops = {}) {
         }
       }
     }
+    if (st) st.write++;
     await env.TMDB_CACHE.put(
       key,
       JSON.stringify({ data: cur, _ts: Date.now() }),
@@ -8367,16 +8610,27 @@ async function rememberPendingWatched(env, ctx, userKey, ops = {}) {
     );
   } catch {}
 }
-async function readPendingWatched(env, userKey) {
+async function readPendingWatched(env, userKey, ctx) {
   if (!userKey || !env || !env.TMDB_CACHE || kvIsDown()) return null;
+  const st = reqKvStat(ctx);
   try {
     const raw = await env.TMDB_CACHE.get(pendingWatchedKey(userKey), {
       type: "json",
     });
+    kvMarkUp();
+    if (st) {
+      st.read++;
+      if (raw == null) st.miss++;
+      else st.hit++;
+    }
     if (!raw || raw.miss) return null;
     const d = raw.data !== undefined ? raw.data : raw;
     return d && typeof d === "object" ? d : null;
   } catch {
+    if (st) {
+      st.read++;
+      st.err++;
+    }
     return null;
   }
 }
@@ -8387,16 +8641,27 @@ function delayedSyncKey(userKey) {
   return `delayedSync:${userKey}`;
 }
 
-async function readDelayedSync(env, userKey) {
+async function readDelayedSync(env, userKey, ctx) {
   if (!userKey || !env || !env.TMDB_CACHE || kvIsDown()) return [];
+  const st = reqKvStat(ctx);
   try {
     const raw = await env.TMDB_CACHE.get(delayedSyncKey(userKey), {
       type: "json",
     });
+    kvMarkUp();
+    if (st) {
+      st.read++;
+      if (raw == null) st.miss++;
+      else st.hit++;
+    }
     if (!raw || raw.miss) return [];
     const d = raw.data !== undefined ? raw.data : raw;
     return Array.isArray(d) ? d : [];
   } catch {
+    if (st) {
+      st.read++;
+      st.err++;
+    }
     return [];
   }
 }
@@ -8404,6 +8669,8 @@ async function readDelayedSync(env, userKey) {
 async function writeDelayedSync(env, ctx, userKey, list) {
   if (!userKey || !env || !env.TMDB_CACHE || kvIsDown()) return;
   try {
+    const st = reqKvStat(ctx);
+    if (st) st.write++;
     await env.TMDB_CACHE.put(
       delayedSyncKey(userKey),
       JSON.stringify({ data: list, _ts: Date.now() }),
@@ -8413,7 +8680,7 @@ async function writeDelayedSync(env, ctx, userKey, list) {
 }
 
 async function enqueueDelayedSync(env, ctx, userKey, item) {
-  const list = await readDelayedSync(env, userKey);
+  const list = await readDelayedSync(env, userKey, ctx);
   const id = Number(item && item.id);
   const next = list.filter((x) => Number(x && x.id) !== id);
   next.push({ ...item, id, at: Date.now() });
@@ -8423,7 +8690,7 @@ async function enqueueDelayedSync(env, ctx, userKey, item) {
 async function removeDelayedSync(env, ctx, userKey, ids) {
   const set = new Set((ids || []).map(Number).filter(Number.isFinite));
   if (!set.size) return;
-  const list = await readDelayedSync(env, userKey);
+  const list = await readDelayedSync(env, userKey, ctx);
   if (!list.length) return;
   const next = list.filter((x) => !set.has(Number(x.id)));
   if (next.length !== list.length)
@@ -8433,7 +8700,7 @@ async function removeDelayedSync(env, ctx, userKey, ids) {
 async function flushDelayedWatchedSync(env, ctx, userKey, headers) {
   if (!env || !env.TMDB_CACHE || kvIsDown() || !userKey || !headers) return [];
   if (isTraktRateLimited(userKey)) return [];
-  const list = await readDelayedSync(env, userKey);
+  const list = await readDelayedSync(env, userKey, ctx);
   if (!list.length) return [];
   const now = Date.now();
   const due = list.filter((x) => {
@@ -8712,7 +8979,7 @@ async function getCalendarCached(
   );
 }
 
-async function peekCalendarCached(today, env, userKey) {
+async function peekCalendarCached(today, env, userKey, ctx) {
   // 只读缓存：key 必须与 getCalendarCached 写入的完全一致
   const key = calendarCacheKey(userKey, today);
   const lgKey = CK.lastGood.calendar(userKey || "anon");
@@ -8722,9 +8989,15 @@ async function peekCalendarCached(today, env, userKey) {
   };
   const readKv = async (k) => {
     if (!env || !env.TMDB_CACHE || kvIsDown()) return null;
+    const st = reqKvStat(ctx);
     try {
       const raw = await env.TMDB_CACHE.get(k, kvReadOpts(k, env));
       kvMarkUp();
+      if (st) {
+        st.read++;
+        if (raw == null) st.miss++;
+        else st.hit++;
+      }
       if (!raw || raw.miss) return null;
       const v = raw.data !== undefined ? raw.data : raw;
       if (!Array.isArray(v)) return null;
@@ -8733,6 +9006,10 @@ async function peekCalendarCached(today, env, userKey) {
       return v;
     } catch (e) {
       kvMarkDown(e);
+      if (st) {
+        st.read++;
+        st.err++;
+      }
       return null;
     }
   };
@@ -8755,7 +9032,7 @@ async function handleActivitySig(request, env, ctx) {
   const cur = await getUserActivitySig(headers, env, ctx, userKey, force);
   let last = null;
   if (userKey) {
-    const syncState = await readSyncState(env, userKey);
+    const syncState = await readSyncState(env, userKey, ctx);
     if (syncState && typeof syncState.sig === "string") last = syncState.sig;
   }
   return authJson(auth, needsCookieUpdate, {
@@ -8788,7 +9065,7 @@ async function handleHomeData(request, env, ctx) {
   const { auth, headers, needsCookieUpdate, userKey } = A;
   const url = new URL(request.url);
 
-  const kvCoolingSec = await syncTraktCooldownFromKV(env, userKey);
+  const kvCoolingSec = await syncTraktCooldownFromKV(env, userKey, ctx);
   const rateLimitedNow = kvCoolingSec > 0 || isTraktRateLimited(userKey);
   const today = new Date(Date.now() + BJ_OFFSET_MS)
     .toISOString()
@@ -8837,7 +9114,7 @@ async function handleHomeData(request, env, ctx) {
 
   let partsBypass = force && !rateLimitedNow;
 
-  const syncState = needUserSig ? await readSyncState(env, userKey) : null;
+  const syncState = needUserSig ? await readSyncState(env, userKey, ctx) : null;
   if (needUserSig) {
     if (syncState && Number.isFinite(Number(syncState.at))) {
       pbLastCheckAt = Number(syncState.at);
@@ -9162,7 +9439,7 @@ async function handleHomeData(request, env, ctx) {
           .toISOString()
           .slice(0, 10);
 
-        let cal = await peekCalendarCached(todayBJ, env, userKey);
+        let cal = await peekCalendarCached(todayBJ, env, userKey, ctx);
         // 手动点刷新（force=1）时日历也必须真拉一次：
         // 原来这里写死 false，日历只能等 KV 的 8 小时 TTL 过期，
         // 于是「刚播出的新集 / 刚出现的待播」怎么点刷新都不更新。
@@ -10151,7 +10428,7 @@ async function handleSeason(request, env, ctx) {
   if (!A.ok) return A.response;
   const { auth, headers, needsCookieUpdate, userKey } = A;
 
-  const kvCoolingSec = await syncTraktCooldownFromKV(env, userKey);
+  const kvCoolingSec = await syncTraktCooldownFromKV(env, userKey, ctx);
   const rateLimitedNow = kvCoolingSec > 0 || isTraktRateLimited(userKey);
   let validShowId = !!(showId && /^\d+$/.test(showId));
 
@@ -10186,7 +10463,7 @@ async function handleSeason(request, env, ctx) {
     validShowId && !rateLimitedNow
       ? __activityDiffers(headers, env, ctx, userKey).catch(() => false)
       : Promise.resolve(false);
-  const dirtyAtP = progressDirtyAt(env, userKey);
+  const dirtyAtP = progressDirtyAt(env, userKey, undefined, ctx);
   const progTracker = { fromCache: null, age: 0 };
   const [progress, traktSeason, tmdbSeason, watchedEpIds] = await Promise.all([
     validShowId
@@ -10342,7 +10619,7 @@ async function handleWatchDiag(request, env, ctx) {
     } catch {}
   }
 
-  const kvCooling = await syncTraktCooldownFromKV(env, userKey);
+  const kvCooling = await syncTraktCooldownFromKV(env, userKey, ctx);
   const coolingSec =
     kvCooling > 0 ? kvCooling : traktRateLimitedRemaining(userKey);
   let traktId = /^\d+$/.test(showParam) ? showParam : null;
@@ -10444,7 +10721,7 @@ async function handleWatchDiag(request, env, ctx) {
         : { present: false, key: calKey };
     const actRaw = await readKv(`act:${userKey}`);
     const actD = actRaw && actRaw.data !== undefined ? actRaw.data : actRaw;
-    const ss = await readSyncState(env, userKey);
+    const ss = await readSyncState(env, userKey, ctx);
     out.activity = {
       cachedAgeSec:
         actRaw && actRaw._ts != null
@@ -10669,7 +10946,7 @@ async function handleApiDetail(request, env, ctx) {
     else return errResponse("参数无效", 400);
     const t = type === "movie" ? "movie" : "tv";
 
-    const kvCoolingSec = await syncTraktCooldownFromKV(env, userKey);
+    const kvCoolingSec = await syncTraktCooldownFromKV(env, userKey, ctx);
     const rateLimitedNow =
       kvCoolingSec > 0 || isTraktRateLimited(userKey);
 
@@ -10735,7 +11012,7 @@ async function handleApiDetail(request, env, ctx) {
           )
         : Promise.resolve(null);
 
-    const dirtyAtP = progressDirtyAt(env, userKey);
+    const dirtyAtP = progressDirtyAt(env, userKey, undefined, ctx);
     const progTracker = { fromCache: null, age: 0 };
     const userProgressP =
       type === "show" && traktId
@@ -10748,7 +11025,7 @@ async function handleApiDetail(request, env, ctx) {
 
                 let pending = null;
                 try {
-                  pending = await readPendingWatched(env, userKey);
+                  pending = await readPendingWatched(env, userKey, ctx);
                 } catch {}
                 const pendingFresh =
                   pending &&
@@ -10757,10 +11034,17 @@ async function handleApiDetail(request, env, ctx) {
                 if (pendingFresh) {
 
                   try {
+                    const st = reqKvStat(ctx);
                     const raw = await env.TMDB_CACHE.get(
                       CK.watchProgress(userKey, traktId),
                       { type: "json" },
                     );
+                    kvMarkUp();
+                    if (st) {
+                      st.read++;
+                      if (raw == null) st.miss++;
+                      else st.hit++;
+                    }
                     const prev =
                       raw && !raw.miss
                         ? raw.data !== undefined
@@ -10780,7 +11064,7 @@ async function handleApiDetail(request, env, ctx) {
                 );
                 if (!r || r.__error) return null;
                 try {
-                  if (!pending) pending = await readPendingWatched(env, userKey);
+                  if (!pending) pending = await readPendingWatched(env, userKey, ctx);
                   return mergeProgressWithPending(r, pending, traktId);
                 } catch {
                   return r;
@@ -10798,7 +11082,7 @@ async function handleApiDetail(request, env, ctx) {
                 staleRetention: USER_SHORT_STALE_RETENTION,
 
                 ...((forceDetail ||
-                  (await progressDirtyAt(env, userKey, traktId)) > 0) &&
+                  (await progressDirtyAt(env, userKey, traktId, ctx)) > 0) &&
                 !rateLimitedNow
                   ? { bypass: true }
                   : {}),
@@ -10842,7 +11126,7 @@ async function handleApiDetail(request, env, ctx) {
             CK.movieHistory(userKey, traktId),
             async () => {
               try {
-                const pending = await readPendingWatched(env, userKey);
+                const pending = await readPendingWatched(env, userKey, ctx);
                 if (
                   pending &&
                   Array.isArray(pending.movieIds) &&
@@ -10866,7 +11150,7 @@ async function handleApiDetail(request, env, ctx) {
               if (!r || r.__error) return null;
 
               try {
-                const pending = await readPendingWatched(env, userKey);
+                const pending = await readPendingWatched(env, userKey, ctx);
                 if (
                   pending &&
                   Array.isArray(pending.movieIds) &&
@@ -11387,6 +11671,7 @@ async function enrichBatch(keys, env, ctx) {
   const bucketData = new Map();
   const bucketIds = [...new Set(keyBucket.values())];
   if (bucketIds.length && env.TMDB_CACHE && !kvIsDown()) {
+    const st = reqKvStat(ctx);
     await Promise.all(
       bucketIds.map(async (b) => {
         try {
@@ -11397,9 +11682,18 @@ async function enrichBatch(keys, env, ctx) {
             raw && raw.items && typeof raw.items === "object" ? raw.items : {};
           bucketData.set(b, items);
           kvMarkUp();
+          if (st) {
+            st.read++;
+            if (raw == null) st.miss++;
+            else st.hit++;
+          }
         } catch (e) {
           bucketData.set(b, {});
           kvMarkDown(e);
+          if (st) {
+            st.read++;
+            st.err++;
+          }
         }
       }),
     );
@@ -11419,8 +11713,7 @@ async function enrichBatch(keys, env, ctx) {
         env,
         CK.tmdb(`/${parsed.kind}/${parsed.value}`),
         false,
-        300,
-        60,
+        ctx,
       );
       if (td && td !== KV_MISS && td !== KV_ERR) {
         const d = td.data !== undefined ? td.data : td;
@@ -12895,7 +13188,7 @@ function renderDetailFragment(d) {
       .join("")}</div></div><button type="button" class="ep-quick-btn" aria-label="快速选集" title="快速选集"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg><span>快速选集</span></button><div class="ep-quick-panel"></div><div class="ep-grid season-body"></div></div>`;
   }
   const rootAttrs = ` data-tmdb-id="${esc(String((tmdb && tmdb.id) || ""))}" data-imdb-id="${esc(String(finalImdbId || ""))}" data-douban-query="${esc(doubanQuery)}"`;
-  return `<div class="detail-wrap"${rootAttrs}><div class="detail-hero">${backdrop ? `<img class="detail-bg" src="${backdrop}" alt="">` : ""}<div class="detail-inner">${poster ? `<img class="detail-poster" src="${poster}" alt="">` : `<div class="detail-poster detail-poster-ph">${isMovie ? "🎬" : "📺"}</div>`}<div class="detail-info"><h1 class="detail-title">${esc(title)}</h1>${tagline ? `<div class="detail-tagline">${esc(tagline)}</div>` : ""}<div class="detail-meta">${year ? `<span>${esc(year)}</span>` : ""}${runtimeStr ? `<span>${esc(runtimeStr)}</span>` : ""}</div>${ratingsSectionHtml}${genres ? `<div class="detail-genres">${esc(genres)}</div>` : ""}${overview ? `<p class="detail-overview" role="button" tabindex="0" title="点击展开/收起全文" onclick="this.classList.toggle('expanded')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();this.classList.toggle('expanded')}">${esc(overview)}</p>` : ""}${statusHtml}${actionsHtml}</div></div></div><div class="detail-body">${seasonsHtml}${castSectionHtml}${trailersSectionHtml}${recsSectionHtml}</div></div>`;
+  return `<div class="detail-wrap"${rootAttrs}><div class="detail-hero">${backdrop ? `<img class="detail-bg" src="${tmdbProxyUrl(backdrop)}" alt="">` : ""}<div class="detail-inner">${poster ? `<img class="detail-poster" src="${tmdbProxyUrl(poster)}" alt="">` : `<div class="detail-poster detail-poster-ph">${isMovie ? "🎬" : "📺"}</div>`}<div class="detail-info"><h1 class="detail-title">${esc(title)}</h1>${tagline ? `<div class="detail-tagline">${esc(tagline)}</div>` : ""}<div class="detail-meta">${year ? `<span>${esc(year)}</span>` : ""}${runtimeStr ? `<span>${esc(runtimeStr)}</span>` : ""}</div>${ratingsSectionHtml}${genres ? `<div class="detail-genres">${esc(genres)}</div>` : ""}${overview ? `<p class="detail-overview" role="button" tabindex="0" title="点击展开/收起全文" onclick="this.classList.toggle('expanded')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();this.classList.toggle('expanded')}">${esc(overview)}</p>` : ""}${statusHtml}${actionsHtml}</div></div></div><div class="detail-body">${seasonsHtml}${castSectionHtml}${trailersSectionHtml}${recsSectionHtml}</div></div>`;
 }
 
 function renderSeasonEpisodes(
@@ -13039,7 +13332,9 @@ function renderSeasonEpisodes(
         : epId
           ? `<button class="ep-check${isWatched ? " watched" : ""}" type="button" aria-label="${isWatched ? "取消已看" : "标记已看"}" title="${isWatched ? "取消已看" : "标记已看"}"${checkAttrs}>${checkSvg}</button>`
           : `<span class="ep-check${isWatched ? " watched" : ""}" title="${isWatched ? "已看" : ""}">${checkSvg}</span>`;
-      const still = ep.still_path ? tmdbPoster(ep.still_path, "w780") : null;
+      const still = ep.still_path
+        ? tmdbProxyUrl(tmdbPoster(ep.still_path, "w780"))
+        : null;
       const stillHtml = still
         ? `<img src="${esc(still)}" loading="lazy" decoding="async" alt="" onerror="this.onerror=null;var bg=document.querySelector('.detail-bg');if(bg&&bg.src)this.src=bg.src">`
         : `<div class="ep-still-ph" data-bg-fallback="1">📺</div>`;
@@ -13345,8 +13640,15 @@ async function handleMore(request, env, ctx) {
       const tryKeys = [CK.playback(userKey), CK.lastGood.playback(userKey)];
       for (const key of tryKeys) {
         if (env && env.TMDB_CACHE && !kvIsDown()) {
+          const st = reqKvStat(ctx);
           try {
             const raw = await env.TMDB_CACHE.get(key, kvReadOpts(key, env));
+            kvMarkUp();
+            if (st) {
+              st.read++;
+              if (raw == null) st.miss++;
+              else st.hit++;
+            }
             if (raw && !raw.miss) {
               const hit = asHomePlaybackList(
                 raw.data !== undefined ? raw.data : raw,
@@ -13771,7 +14073,7 @@ function splashLogoSvg() {
 }
 
 function commonHeadMeta() {
-  return `<meta charset="utf-8">${THEME_BOOT_SCRIPT}<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,maximum-scale=1,user-scalable=no"><meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate"><meta http-equiv="Pragma" content="no-cache"><meta name="color-scheme" content="dark light"><meta name="theme-color" content="${THEME_COLOR}"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"><meta name="apple-mobile-web-app-title" content="${APP_NAME}"><meta name="mobile-web-app-capable" content="yes"><meta name="format-detection" content="telephone=no"><title>${APP_NAME}</title><link rel="icon" href="${FAVICON_URL}" type="image/png"><link rel="apple-touch-icon" href="${ICON_512}"><link rel="manifest" href="/manifest.webmanifest"><link rel="preconnect" href="https://image.tmdb.org" crossorigin>`;
+  return `<meta charset="utf-8">${THEME_BOOT_SCRIPT}<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,maximum-scale=1,user-scalable=no"><meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate"><meta http-equiv="Pragma" content="no-cache"><meta name="color-scheme" content="dark light"><meta name="theme-color" content="${THEME_COLOR}"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"><meta name="apple-mobile-web-app-title" content="${APP_NAME}"><meta name="mobile-web-app-capable" content="yes"><meta name="format-detection" content="telephone=no"><title>${APP_NAME}</title><link rel="icon" href="${FAVICON_URL}" type="image/png"><link rel="apple-touch-icon" href="${ICON_512}"><link rel="manifest" href="/manifest.webmanifest">`;
 }
 
 function pageHeadEarly() {
@@ -13935,14 +14237,9 @@ document.addEventListener('click',function(e){
   panel.querySelectorAll('.cal-strip-day').forEach(function(x){x.classList.toggle('is-on',x===dayBtn);});
   var col=panel.querySelector('.cal-day-col[data-day="'+dayBtn.dataset.day+'"]');
   if(!col)return;
-  var row=col.closest('.cal-days-row');
-  if(row&&row.scrollWidth>row.clientWidth+2){
-    __calScrollColIntoView(col,{force:true,align:'start'});
-  }else{
-    var headerH=document.querySelector('.top-sticky')?document.querySelector('.top-sticky').offsetHeight:60;
-    var top=col.getBoundingClientRect().top+window.pageYOffset-headerH-12;
-    window.scrollTo({top:Math.max(0,top),behavior:'smooth'});
-  }
+  // 横向有滚动条时滚到列首；窄屏竖排走纵向分支（自带落点校正，
+  // 原手写 scrollTo 是开环的，今天在页面底部时跳不到位）
+  __calScrollColIntoView(col,{force:true,align:'start'});
 });
 
 function applyPlayback(d,isCache){
@@ -14265,10 +14562,43 @@ function __calScrollColIntoView(el,opts){
     var sticky=document.querySelector('.top-sticky');
     var headerH=sticky?(sticky.offsetHeight||0):0;
     var cur=window.pageYOffset||document.documentElement.scrollTop||0;
-    var topY=cr.top+cur-headerH-12;
-    if(Math.abs(cur-Math.max(0,topY))>4){
-      try{window.scrollTo({top:Math.max(0,topY),behavior:__calReduceMotion()?'auto':'smooth'});}
-      catch(e){window.scrollTo(0,Math.max(0,topY));}
+    // 今天是最后一天时目标位置超过可滚动上限，显式夹到页底，
+    // 不依赖浏览器隐式 clamp（clamp 后仍可能被后续逻辑拉回）
+    var maxTop=Math.max(
+      0,
+      (document.documentElement.scrollHeight||0)-(window.innerHeight||0),
+    );
+    var topY=Math.min(Math.max(0,cr.top+cur-headerH-12),maxTop);
+    if(Math.abs(cur-topY)>4){
+      try{window.scrollTo({top:topY,behavior:__calReduceMotion()?'auto':'smooth'});}
+      catch(e){window.scrollTo(0,topY);}
+      // 平滑滚动是开环的：途中日历 DOM 被替换、enrich 补文本改变列高、
+      // 移动端地址栏收起导致视口变高，都可能让落点偏短或被回弹——
+      // 今天在页面底部时距离最长、最容易翻车。与横向分支一样做两次
+      // 落点校正：目标列不在视口内（被头部遮挡 / 还在视口下方）就用
+      // instant 直接修正。
+      var __vFix=function(){
+        var c2=el.getBoundingClientRect();
+        if(!c2||!c2.width)return;
+        var vh=window.innerHeight||document.documentElement.clientHeight||0;
+        var st2=document.querySelector('.top-sticky');
+        var h2=st2?(st2.offsetHeight||0):0;
+        var okTop=c2.top>=h2-2&&c2.top<=vh-80;
+        if(okTop)return;
+        var c2v=window.pageYOffset||document.documentElement.scrollTop||0;
+        var m2=Math.max(
+          0,
+          (document.documentElement.scrollHeight||0)-(window.innerHeight||0),
+        );
+        var t2=Math.min(Math.max(0,c2.top+c2v-h2-12),m2);
+        try{window.scrollTo({top:t2,behavior:'auto'});}
+        catch(e2){window.scrollTo(0,t2);}
+      };
+      try{clearTimeout(el.__calVFixT1);clearTimeout(el.__calVFixT2);}catch(e){}
+      try{
+        el.__calVFixT1=setTimeout(__vFix,620);
+        el.__calVFixT2=setTimeout(__vFix,1050);
+      }catch(e){}
     }
     return true;
   }
@@ -15051,7 +15381,7 @@ var __searchTimer=null,__searchSeq=0;
 // ---------------------------------------------------------------------------
 // 17. 前端：搜索结果项渲染（含简介）
 // ---------------------------------------------------------------------------
-function __renderSearchItem(it){var emoji=it.type==='movie'?'🎬':'📺';var poster=it.poster?'<img src="'+__esc(it.poster)+'" loading="lazy" decoding="async" alt="">':'<div class="poster-ph"><span>'+emoji+'</span></div>';var tag=it.type==='movie'?'电影':'剧集';var ov=it.overview?'<div class="overview">'+__esc(it.overview)+'</div>':'';return '<div class="item clickable" data-detail-type="'+it.type+'" data-detail-id="tmdb-'+it.tmdbId+'" role="button" tabindex="0"><div class="poster">'+poster+'</div><div class="info"><div class="name-row"><span class="name">'+__esc(it.title)+'</span></div><div class="meta">'+tag+(it.year?' · '+__esc(String(it.year)):'')+'</div>'+ov+'</div></div>';}
+function __renderSearchItem(it){var emoji=it.type==='movie'?'🎬':'📺';var poster=it.poster?'<img src="'+__esc(__imgProxy(it.poster))+'" loading="lazy" decoding="async" alt="">':'<div class="poster-ph"><span>'+emoji+'</span></div>';var tag=it.type==='movie'?'电影':'剧集';var ov=it.overview?'<div class="overview">'+__esc(it.overview)+'</div>':'';return '<div class="item clickable" data-detail-type="'+it.type+'" data-detail-id="tmdb-'+it.tmdbId+'" role="button" tabindex="0"><div class="poster">'+poster+'</div><div class="info"><div class="name-row"><span class="name">'+__esc(it.title)+'</span></div><div class="meta">'+tag+(it.year?' · '+__esc(String(it.year)):'')+'</div>'+ov+'</div></div>';}
 async function __doSearch(q){var box=document.getElementById('search-results');if(!box)return;if(!q){__loadTrending();return;}var seq=++__searchSeq;box.innerHTML='<div class="pane-loading has-sk" style="padding:18px 0">'+__skGrid(6)+'<div class="loading-note">加载中</div></div>';try{var r=await fetch('/api/search?q='+encodeURIComponent(q));if(seq!==__searchSeq)return;if(!r.ok)throw new Error('HTTP '+r.status);var data=await r.json();if(seq!==__searchSeq)return;var items=(data&&data.items)||[];if(!items.length){box.innerHTML='<div class="empty"><p>没有找到相关结果</p></div>';return;}box.innerHTML=items.map(__renderSearchItem).join('');}catch(err){if(seq!==__searchSeq)return;box.innerHTML='<div class="empty"><p>搜索失败：'+__esc(err.message)+'</p></div>';}}
 var __trendingLoaded=false;
 function __isTrendCollapsed(id){try{return localStorage.getItem('mt:trend-col:'+id)==='1';}catch(e){return false;}}
