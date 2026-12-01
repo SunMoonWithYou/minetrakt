@@ -31,7 +31,7 @@
 // 1. 应用常量、API 端点、主题与静态资源
 // ---------------------------------------------------------------------------
 // 应用版本号（同时作为 JS/CSS 缓存破坏参数）
-const APP_VERSION = "26.11.30-2.0";
+const APP_VERSION = "26.12.01.1.1";
 const APP_JS_VERSION = APP_VERSION;
 const APP_CSS_VERSION = APP_VERSION;
 
@@ -2065,7 +2065,15 @@ async function cachedJSON(
 const SW_JS_CONTENT = String.raw`const VERSION = "v${APP_VERSION}";
 const RUNTIME_CACHE = "trakt-static-" + VERSION;
 const NAV_CACHE = "trakt-nav-" + VERSION;
+// 图片独立于版本号：/img（TMDB 海报）与图标内容不变，
+// 若跟 RUNTIME_CACHE 一起在发版时被清空，每次升级都要把所有海报
+// 从网络重新拉一遍，弱网下首屏会明显变慢。这个缓存跨版本保留。
+const IMG_CACHE = "trakt-img-v1";
+const IMG_MAX_ENTRIES = 260;
 const NAV_TIMEOUT = 2000;
+// 首页 SWR 后台刷新的最小间隔：连续导航时不必每次都打一次网络
+const LAUNCH_REFRESH_GAP = 20000;
+var __launchRefreshAt = 0;
 self.addEventListener("install", function () {
   self.skipWaiting();
 });
@@ -2076,7 +2084,8 @@ self.addEventListener("activate", function (e) {
       await Promise.all(
         keys
           .filter(function (k) {
-            return k !== RUNTIME_CACHE && k !== NAV_CACHE;
+            // 保留三类：当前版本的静态缓存、导航缓存，以及跨版本复用的图片缓存
+            return k !== RUNTIME_CACHE && k !== NAV_CACHE && k !== IMG_CACHE;
           })
           .map(function (k) {
             return caches.delete(k);
@@ -2100,23 +2109,31 @@ self.addEventListener("fetch", function (event) {
   if (req.mode === "navigate") {
     event.respondWith(
       new URL(req.url).pathname === "/"
-        ? navigateLaunchSwr(req)
+        ? navigateLaunchSwr(req, event)
         : navigateNetworkFirst(req),
     );
     return;
   }
   if (url.pathname.indexOf("/api/") === 0) return;
   if (url.pathname.indexOf("/auth/") === 0) return;
+  // 图片：内容按 URL 不变（/img 的 u= 参数即唯一标识），走 cache-first +
+  // 跨版本保留的 IMG_CACHE，不再每次导航都后台回源一遍。
+  if (
+    url.pathname === "/img" ||
+    /\.(?:png|jpg|jpeg|svg|webp|ico)$/i.test(url.pathname)
+  ) {
+    event.respondWith(imageCacheFirst(req, event));
+    return;
+  }
   if (
     url.pathname === "/app.css" ||
     url.pathname === "/app.js" ||
-    url.pathname === "/img" ||
     url.pathname === "/manifest.webmanifest" ||
     url.pathname === "/favicon.ico" ||
     url.pathname.indexOf("/assets/") === 0 ||
-    /\.(?:png|jpg|jpeg|svg|webp|ico|woff2?|css|js)$/i.test(url.pathname)
+    /\.(?:woff2?|css|js)$/i.test(url.pathname)
   ) {
-    event.respondWith(staleWhileRevalidate(req));
+    event.respondWith(staleWhileRevalidate(req, event));
   }
 });
 var __cachePs = {};
@@ -2135,15 +2152,27 @@ function getCache(name) {
  * Service Worker：首页（启动页）用"先给缓存、后台更新"。
  * 用户点开 App 能立刻看到骨架，不会对着白屏等网络。
  */
-async function navigateLaunchSwr(req) {
+async function navigateLaunchSwr(req, event) {
   var cache = await getCache(NAV_CACHE);
   var cached = await cache.match(req);
   if (navCacheValid(cached)) {
-    fetch(req)
-      .then(function (r) {
-        if (r && r.ok) cache.put(req, r.clone()).catch(function () {});
-      })
-      .catch(function () {});
+    // 命中缓存就立刻返回；后台更新挂到 waitUntil，否则响应一结束
+    // SW 可能被终止，缓存写入会丢（下次冷启动又拿旧页）。
+    // 同时加最小刷新间隔，避免连续导航每次都打一次网络。
+    var now = Date.now();
+    if (!__launchRefreshAt || now - __launchRefreshAt > LAUNCH_REFRESH_GAP) {
+      __launchRefreshAt = now;
+      var bg = fetch(req)
+        .then(function (r) {
+          if (r && r.ok) return cache.put(req, r.clone());
+        })
+        .catch(function () {});
+      if (event && typeof event.waitUntil === "function") {
+        try {
+          event.waitUntil(bg);
+        } catch (e) {}
+      }
+    }
     return cached;
   }
   var r = await fetch(req);
@@ -2206,7 +2235,7 @@ async function navigateNetworkFirst(req) {
 /**
  * Service Worker：静态资源（CSS/JS/图片）先给缓存，同时后台拉新版。
  */
-async function staleWhileRevalidate(req) {
+async function staleWhileRevalidate(req, event) {
   var cacheP = getCache(RUNTIME_CACHE);
   var networkP = fetch(req).then(function (r) {
     if (r && r.ok && r.type !== "opaque") {
@@ -2218,7 +2247,14 @@ async function staleWhileRevalidate(req) {
     }
     return r;
   });
-  networkP.catch(function () {});
+  // 挂 waitUntil：返回缓存后 SW 可能被终止，否则后台写入/网络请求会中断
+  if (event && typeof event.waitUntil === "function") {
+    try {
+      event.waitUntil(networkP.catch(function () {}));
+    } catch (e) {}
+  } else {
+    networkP.catch(function () {});
+  }
   var cached = await cacheP
     .then(function (c) {
       return c.match(req);
@@ -2227,6 +2263,43 @@ async function staleWhileRevalidate(req) {
       return undefined;
     });
   return cached || networkP;
+}
+/**
+ * Service Worker：图片缓存优先。
+ * 图片 URL 内含唯一的 TMDB 路径（u= 参数），内容永不变化，
+ * 因此命中缓存直接返回，完全不必后台回源；未命中才走网络并写入。
+ * IMG_CACHE 不带版本号，发版时不会被 activate 清掉。
+ */
+async function imageCacheFirst(req, event) {
+  var cache = await getCache(IMG_CACHE);
+  var cached = await cache.match(req).catch(function () {
+    return undefined;
+  });
+  if (cached) return cached;
+  var r = await fetch(req);
+  if (r && r.ok && r.type !== "opaque") {
+    var putP = cache
+      .put(req, r.clone())
+      .then(function () {
+        return trimCache(cache, IMG_MAX_ENTRIES);
+      })
+      .catch(function () {});
+    if (event && typeof event.waitUntil === "function") {
+      try {
+        event.waitUntil(putP);
+      } catch (e) {}
+    }
+  }
+  return r;
+}
+// 按插入顺序裁剪，超限时删掉最旧的一批，避免图片缓存无限膨胀。
+async function trimCache(cache, maxEntries) {
+  try {
+    var keys = await cache.keys();
+    var overflow = keys.length - maxEntries;
+    if (overflow <= 0) return;
+    for (var i = 0; i < overflow; i++) await cache.delete(keys[i]);
+  } catch (e) {}
 }`;
 
 async function handleFetch(request, env, ctx) {
@@ -2595,11 +2668,22 @@ async function handleAsset(path, ctx) {
   }
 }
 
-function immutableAssetResponse(request, etag, cacheHeaders, body, bodyHeaders = {}) {
+// body 改成惰性提供（函数）：304 命中时根本不生成内容。
+// 原来 pageStyles()/getClientSideScripts() 作为实参立即求值，即使
+// If-None-Match 命中返回 304，也已经白拼了 196KB CSS / 326KB JS。
+function immutableAssetResponse(request, etag, cacheHeaders, bodyOrFn, bodyHeaders = {}) {
   if (request && request.headers.get("If-None-Match") === etag) {
     return new Response(null, { status: 304, headers: cacheHeaders });
   }
+  const body = typeof bodyOrFn === "function" ? bodyOrFn() : bodyOrFn;
   return new Response(body, { headers: { ...cacheHeaders, ...bodyHeaders } });
+}
+
+// app.js 内容只依赖版本常量，isolate 复用期内拼一次即可。
+let __clientScriptsCache = null;
+function getClientSideScriptsCached() {
+  if (__clientScriptsCache == null) __clientScriptsCache = getClientSideScripts();
+  return __clientScriptsCache;
 }
 
 function handleAppCss(request) {
@@ -2612,7 +2696,7 @@ function handleAppCss(request) {
       "Cache-Control": "public, max-age=31536000, immutable",
       ETag: etag,
     },
-    pageStyles(),
+    pageStyles,
   );
 }
 
@@ -2625,7 +2709,7 @@ function handleAppJs(request) {
       "Cache-Control": "public, max-age=31536000, immutable",
       ETag: etag,
     },
-    getClientSideScripts(),
+    getClientSideScriptsCached,
     { "Content-Type": "application/javascript; charset=utf-8" },
   );
 }
@@ -4096,6 +4180,86 @@ async function tmdbSeasonStillMap(tmdbId, season, env, ctx) {
     }
   }
   return map;
+}
+
+// 从 TMDB season 详情（已带 language=zh-CN，且走 cachedJSON 缓存）取某一季的
+// 中文单集名映射：episode_number -> name。Trakt 的 ep.title 只有英文，
+// 这是历史/继续观看等卡片上单集名显示英文的根因。
+async function tmdbEpisodeZhMap(tmdbId, season, env, ctx) {
+  if (!env || !env.TMDB_API_KEY) return null;
+  const sid = Number(tmdbId),
+    sn = Number(season);
+  if (!Number.isFinite(sid) || sid <= 0) return null;
+  if (!Number.isFinite(sn) || sn < 0) return null;
+  const data = await tmdbDetailCached(
+    `/tv/${sid}/season/${sn}`,
+    env,
+    ctx,
+    TMDB_KV_TTL,
+  );
+  if (!data || !Array.isArray(data.episodes)) return null;
+  const map = new Map();
+  for (const ep of data.episodes) {
+    if (ep && ep.episode_number != null && ep.name) {
+      const n = Number(ep.episode_number);
+      if (Number.isFinite(n)) map.set(n, String(ep.name).trim());
+    }
+  }
+  return map.size ? map : null;
+}
+
+// 批量给观看记录条目补中文单集名：写入 item.episode.__zhTitle / item.__zhTitle。
+// 按 (tmdbId, season) 分组，同一季只取一次 TMDB season（命中缓存则零回源），
+// 避免逐条请求。仅处理 episode 类型条目。
+async function attachEpisodeZhTitles(list, env, ctx, maxFetch = 40) {
+  if (!env || !env.TMDB_API_KEY || !Array.isArray(list) || !list.length)
+    return list;
+  const limit = Math.max(0, Number(maxFetch) || 0);
+  const groups = new Map(); // key: "tmdbId:season"
+  const targets = [];
+  for (const item of list) {
+    if (!item || !item.episode) continue;
+    const show = item.show || (item.episode.show || null);
+    const tmdbId =
+      (show && show.ids && show.ids.tmdb) ||
+      (item.episode.ids && item.episode.ids.tmdb) ||
+      null;
+    const ep = item.episode;
+    const season =
+      ep.season != null ? ep.season : ep.season_number != null ? ep.season_number : null;
+    const number =
+      ep.number != null
+        ? ep.number
+        : ep.episode_number != null
+          ? ep.episode_number
+          : null;
+    if (!tmdbId || season == null || number == null) continue;
+    if (ep.__zhTitle) continue; // 已有中文名（enrich 缓存）则跳过
+    const key = tmdbId + ":" + season;
+    if (!groups.has(key))
+      groups.set(key, { tmdbId, season: Number(season), eps: [] });
+    groups.get(key).eps.push({ item, ep, number: Number(number) });
+  }
+  let groupKeys = [...groups.keys()];
+  if (limit > 0 && groupKeys.length > limit) groupKeys = groupKeys.slice(0, limit);
+  if (!groupKeys.length) return list;
+  await Promise.all(
+    groupKeys.map(async (key) => {
+      const g = groups.get(key);
+      try {
+        const map = await tmdbEpisodeZhMap(g.tmdbId, g.season, env, ctx);
+        if (!map) return;
+        for (const { item, ep, number } of g.eps) {
+          const zh = map.get(number);
+          if (zh) {
+            ep.__zhTitle = zh;
+            item.__zhTitle = zh;
+          }
+        }
+      } catch (_) {}
+    }),
+  );
+  return list;
 }
 
 async function tmdbEpisodeStill(tmdbId, season, episode, env, ctx) {
@@ -9248,6 +9412,32 @@ async function handleHomeData(request, env, ctx) {
         () => null,
       );
 
+      // 日历（用于在继续观看里补充「6 小时内上映」的 upcoming）提前与
+      // playback 主请求并行预拉。原来要等 playback 全部处理完后才同步
+      // await calRefresh()——缓存一空就串行干等 9s，是「继续观看有时加载
+      // 很久」的主因之一。现在这段与主数据同帧发起，到用时几乎零等待。
+      const __calToday = new Date(Date.now() + BJ_OFFSET_MS)
+        .toISOString()
+        .slice(0, 10);
+      const __calForce = !!(force && !rateLimitedNow);
+      const __calRefresh = () =>
+        getCalendarCached(
+          __calToday,
+          headers,
+          env,
+          ctx,
+          userKey,
+          __calForce,
+          null,
+        ).catch(() => null);
+      const __calPrefetchP = (async () => {
+        const peek = await peekCalendarCached(__calToday, env, userKey, ctx);
+        if (peek) return { cal: peek, needBgRefresh: true };
+        // 缓存空：在主数据并行轨道上真拉一次，不再阻塞后续
+        const fresh = await __calRefresh();
+        return { cal: fresh, needBgRefresh: false };
+      })();
+
       const rawPb = await cachedJSON(
         env,
         ctx,
@@ -9266,15 +9456,25 @@ async function handleHomeData(request, env, ctx) {
           const nitroDown = __nitroDownUntil > Date.now();
           // 手动刷新（force/bypass）时只认官方 /sync/playback，避免第三方 up_next_nitro 返回已放弃的条目
           const onlyOfficial = !!(pbBypass || force);
+          // 第三方 nitro 只提供「下一集」补充，失败只降级自己（见下方 upNextFinal）。
+          // 给它加 6.5s 硬超时：原来 15s 超时会让 Promise.all 干等最慢者，
+          // 首屏只要它慢就整体卡住。超时后立即按失败降级，不拖累官方数据。
+          const nitroP =
+            nitroDown || onlyOfficial
+              ? Promise.resolve([])
+              : Promise.race([
+                  fetchJson(
+                    `${TRAKT_API}/sync/progress/up_next_nitro?extended=full&images=poster,screenshot,fanart&limit=30&intent=continuing`,
+                    1,
+                    6000,
+                  ).catch((e) => ({ __error: String(e) })),
+                  new Promise((r) =>
+                    setTimeout(() => r({ __error: "nitro timeout" }), 6500),
+                  ),
+                ]);
           const [paused, upNextRaw] = await Promise.all([
             fetchJson(`${TRAKT_API}/sync/playback?extended=full`, 1, 12000),
-            (nitroDown || onlyOfficial)
-              ? Promise.resolve([])
-              : fetchJson(
-                  `${TRAKT_API}/sync/progress/up_next_nitro?extended=full&images=poster,screenshot,fanart&limit=30&intent=continuing`,
-                  1,
-                  15000,
-                ).catch((e) => ({ __error: String(e) })),
+            nitroP,
           ]);
           let upNext = upNextRaw;
           if (nitroDown) {
@@ -9435,38 +9635,19 @@ async function handleHomeData(request, env, ctx) {
             enumerable: false,
           });
         } catch {}
-        const todayBJ = new Date(Date.now() + BJ_OFFSET_MS)
-          .toISOString()
-          .slice(0, 10);
-
-        let cal = await peekCalendarCached(todayBJ, env, userKey, ctx);
-        // 手动点刷新（force=1）时日历也必须真拉一次：
-        // 原来这里写死 false，日历只能等 KV 的 8 小时 TTL 过期，
-        // 于是「刚播出的新集 / 刚出现的待播」怎么点刷新都不更新。
-        const calForce = !!(force && !rateLimitedNow);
-        const calRefresh = () =>
-          getCalendarCached(
-            todayBJ,
-            headers,
-            env,
-            ctx,
-            userKey,
-            calForce,
-            null,
-          ).catch(() => null);
-        if (!cal) {
-          // 首次访问 / 周键轮换 / KV 过期清理时缓存为空：
-          // 单独的 playback 请求同步补拉一次，part=all 则丢后台，避免抢限流额度
-          if (part === "playback") cal = await calRefresh();
-          else if (ctx && typeof ctx.waitUntil === "function")
-            ctx.waitUntil(calRefresh());
-        } else if (
+        // 消费前面与 playback 主数据并行发起的日历预取结果。
+        // 缓存空时真拉已在并行轨道完成，这里 await 几乎零等待；
+        // 不再「处理完 playback 才同步等 9s」。
+        const { cal: calPrefetched, needBgRefresh } = await __calPrefetchP;
+        let cal = calPrefetched;
+        if (
+          needBgRefresh &&
           part === "playback" &&
           ctx &&
           typeof ctx.waitUntil === "function"
         ) {
-          // 首页只读快照不会自己更新，这里让它按 TTL 在后台刷新，避免永远是旧日历
-          ctx.waitUntil(calRefresh());
+          // 命中缓存时后台按 TTL 刷新，避免首页只读快照永远是旧日历
+          ctx.waitUntil(__calRefresh());
         }
         // 日历里 6 小时内上映的也放入继续观看
         let localUpcoming = [];
@@ -9886,6 +10067,8 @@ async function handleHomeData(request, env, ctx) {
         CK.histImages(userKey),
         20,
       ).catch(() => {});
+      // 补中文单集名（Trakt 的 ep.title 是英文，从 TMDB zh-CN season 缓存取）
+      await attachEpisodeZhTitles(historyItems, env, ctx, 20).catch(() => {});
       let historyPageCount = 1;
       if (history && !Array.isArray(history) && history.pageCount)
         historyPageCount = Number(history.pageCount) || 1;
@@ -11524,8 +11707,9 @@ function buildBaseItem(traktItem) {
     base.line1 =
       e.season != null && e.number != null
         ? `第 ${e.season} 季 第 ${e.number} 集${
-            e.title && !/^Episode\s*\d+$/i.test(String(e.title).trim())
-              ? " · " + e.title
+            (e.__zhTitle || e.title) &&
+            !/^Episode\s*\d+$/i.test(String(e.__zhTitle || e.title).trim())
+              ? " · " + (e.__zhTitle || e.title)
               : ""
           }`
         : s.year
@@ -13581,6 +13765,7 @@ async function handleMore(request, env, ctx) {
       CK.histImages(userKey),
       PAGE_SIZE,
     ).catch(() => {});
+    await attachEpisodeZhTitles(data.items, env, ctx, PAGE_SIZE).catch(() => {});
     return authResp(
       auth,
       needsCookieUpdate,
