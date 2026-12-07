@@ -1,6 +1,4 @@
-
-
-const APP_VERSION = "26.12.03.1.0";
+const APP_VERSION = "26.12.07.1.0";
 const APP_JS_VERSION = APP_VERSION;
 const APP_CSS_VERSION = APP_VERSION;
 
@@ -4150,7 +4148,7 @@ function applyPbImage(j, imgMap) {
   return true;
 }
 
-const CW_UPCOMING_WINDOW_MS = 6 * 3600 * 1000;
+const CW_UPCOMING_WINDOW_MS = 8 * 3600 * 1000;
 const CW_AIRING_WINDOW_MS = 2 * 3600 * 1000;
 const CW_AIRED_WINDOW_MS = 72 * 3600 * 1000;
 
@@ -4529,7 +4527,11 @@ function mergeContinueLists(
         return markSkip("notStarted");
       }
     }
+    // 本地「即将播出 / 正在播出 / 刚播出」条目来自日历，没有 progress 字段，
+    // 不能交给 residualPlaybackVerdict 判断（它会因无进度误判为已看完而 drop）。
+    // 与 filterContinueEntries / isStalePause 里的 isLocalAirEntry 豁免保持一致。
     if (
+      !isLocalAirEntry(entry) &&
       watched &&
       entry.episode &&
       entry.episode.ids &&
@@ -5038,6 +5040,29 @@ function isUsableBoardPayload(data) {
   }
 }
 
+// 数据源某一期只推了部分分类时，不要把空分类写进 KV 冲掉旧榜单。
+// 递归地：新数据里为空的数组，用旧数据同位置的非空数组回填。
+function fillEmptyBoardArrays(fresh, stale) {
+  if (!fresh || typeof fresh !== "object" || !stale || typeof stale !== "object")
+    return fresh;
+  if (Array.isArray(fresh) || Array.isArray(stale)) {
+    if (Array.isArray(fresh) && fresh.length) return fresh;
+    if (Array.isArray(stale) && stale.length) return stale;
+    return fresh;
+  }
+  const out = { ...fresh };
+  for (const k of Object.keys(fresh)) {
+    const f = fresh[k];
+    const s = stale[k];
+    if (Array.isArray(f)) {
+      if (!f.length && Array.isArray(s) && s.length) out[k] = s;
+    } else if (f && typeof f === "object" && s && typeof s === "object") {
+      out[k] = fillEmptyBoardArrays(f, s);
+    }
+  }
+  return out;
+}
+
 const MEM_CACHE_TTL = 12 * 3600 * 1000;
 const __hotListMem = new Map();
 const __summaryMem = new Map();
@@ -5105,10 +5130,24 @@ async function getBoardRaw(
           return null;
         }
         if (!r.ok) return null;
-        const data = await r.json();
+        let data = await r.json();
         
         if (validateOnFetch && !isUsableBoardPayload(data)) return null;
         if (!isUsableBoardPayload(data)) return null;
+
+        // 数据源这一期常常只推部分分类：用 KV 里的旧数据回填本次为空的
+        // 分类，避免空数组把已有的旧榜单冲掉而显示「今日暂未更新」。
+        try {
+          if (env && env.TMDB_CACHE && !kvIsDown()) {
+            const rawOld = await env.TMDB_CACHE.get(key, kvReadOpts(key, env));
+            kvMarkUp();
+            const oldPayload =
+              rawOld && rawOld.data !== undefined ? rawOld.data : rawOld;
+            if (oldPayload && typeof oldPayload === "object" && !oldPayload.miss) {
+              data = fillEmptyBoardArrays(data, oldPayload);
+            }
+          }
+        } catch {}
         
         const etag = r.headers.get("ETag") || r.headers.get("etag");
         if (etag && env && env.TMDB_CACHE) {
@@ -5131,6 +5170,9 @@ async function getBoardRaw(
       bypass: !!force,
       revalidate: !!force,
       staleRetention: PUBLIC_STALE_RETENTION,
+      // API 彻底失效（fetcher 返回 null）时，用最后一份好数据兜底展示，
+      // 而不是直接显示空榜。
+      lastGoodKey: "lg:board:" + key,
     },
   );
 
@@ -9403,9 +9445,12 @@ async function handleHomeData(request, env, ctx) {
             hideMap,
           );
           
+          // 本地日历条目：即将播出 + 正在播出/刚播出 都要进入继续观看。
+          // 已看的集数已在 calendarToLocalContinue 里用观看记录剔除，
+          // 同剧重复项由 mergeContinueLists 去重，故无需只保留 upcoming。
           if (Array.isArray(localUpcoming)) {
             localUpcoming = localUpcoming.filter(
-              (e) => e && e.__localUpcoming === true,
+              (e) => e && (e.__localUpcoming === true || e.__localAired === true),
             );
           }
         } catch {}
