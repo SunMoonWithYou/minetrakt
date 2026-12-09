@@ -1,4 +1,4 @@
-const APP_VERSION = "26.12.09.2.0";
+const APP_VERSION = "26.12.09.3.0";
 const APP_JS_VERSION = APP_VERSION;
 const APP_CSS_VERSION = APP_VERSION;
 
@@ -4373,6 +4373,8 @@ function applyPbImage(j, imgMap) {
   }
   if (rec.b) j.entry.__backdropUrl = rec.b;
   if (rec.t) j.entry.__zhTitle = rec.t;
+  // 集名中文缓存：key 含季/集号，可安全复用，避免缓存命中后集名回退成英文
+  if (rec.e && j.ep) j.ep.__zhTitle = rec.e;
   j.entry.__tmdbId = j.tmdbId;
   if (j.ep) j.ep.__tmdbId = j.tmdbId;
   return true;
@@ -4976,6 +4978,17 @@ async function attachContinueStillsForPlayback(
           env,
           ctx,
         ).catch(() => null);
+
+        // 集名中文：与 still 图同源（/tv/{id}/season/{n}?language=zh-CN），
+        // 同请求内命中 TMDB 缓存/memo，不额外增加请求。
+        const epZhP = (async () => {
+          if (j.kind !== "tv" || j.season == null || j.number == null)
+            return null;
+          if (j.ep && j.ep.__zhTitle) return j.ep.__zhTitle;
+          const map = await tmdbEpisodeZhMap(j.tmdbId, j.season, env, ctx);
+          const zhEp = map ? map.get(Number(j.number)) : null;
+          return zhEp || null;
+        })().catch(() => null);
         const artP = (async () => {
           if (j.kind === "tv" && j.season != null && j.number != null) {
             const map = seasonMaps.get(seasonKey(j.tmdbId, j.season));
@@ -5002,8 +5015,15 @@ async function attachContinueStillsForPlayback(
             if (bd) j.entry.__backdropUrl = bd;
           }
         })();
-        const zh = await Promise.all([zhP, artP]).then((r) => r[0]);
+        const bounds = await Promise.all([zhP, artP, epZhP]);
+        const zh = bounds[0];
+        const epZh = bounds[2];
         if (zh) j.entry.__zhTitle = zh;
+        if (epZh && j.ep) {
+          j.ep.__zhTitle = epZh;
+          // upnext 源渲染时读的是 entry.progress.next_episode，即 j.ep 本身；
+          // playback 源读 entry.episode（同对象），故一处赋值即可覆盖两种来源。
+        }
       } catch (_) {}
     }),
   );
@@ -5022,6 +5042,10 @@ async function attachContinueStillsForPlayback(
     }
     if (j.entry.__zhTitle && j.entry.__zhTitle !== old.t) {
       old.t = j.entry.__zhTitle;
+      changed = true;
+    }
+    if (j.ep && j.ep.__zhTitle && j.ep.__zhTitle !== old.e) {
+      old.e = j.ep.__zhTitle;
       changed = true;
     }
     if (changed) {
@@ -10027,21 +10051,37 @@ async function handleHomeData(request, env, ctx) {
 
       pbLastCheckAt = Date.now();
     }
-    // 更新时间以「上次数据实质变化的时间」为准，跨请求稳定：
-    // writeSyncState 已去重——只有 sig / watchedAt / playbackTs 真变化才更新 at，
-    // 内容没变时 syncState.at 保持不变，不会跳成「刚刚」。
-    // playbackDataTs 实时拉取时 age 可能被算成 0 而误判成「刚刚」，故降为兜底。
-    // 仅当本次请求确实检测到签名变化（数据刚变）才立刻显示「刚刚」。
+    // 更新时间以「继续观看数据自身最新的观看时间」为第一优先：
+    // 它等于卡片上显示的相对时间（如「20分钟前」）的源，两者天然一致；
+    // 数据没变时该时间戳不变，跨请求稳定；真看了新集才前进。
+    // 列表为空时回落到 syncState.at（上次数据变化落盘时间）等兜底。
     const stableSyncAt =
       syncState && Number.isFinite(Number(syncState.at)) && Number(syncState.at) > 0
         ? Number(syncState.at)
         : 0;
-    const sigChangedNow = !!(
-      actSig && actSig.sig && syncState && syncState.sig && actSig.sig !== syncState.sig
-    );
-    const lastSyncAt = sigChangedNow
-      ? Date.now()
-      : stableSyncAt || playbackDataTs || userUpdatedAt || pbLastCheckAt || null;
+    let latestWatchedAt = 0;
+    if (Array.isArray(playback)) {
+      for (const it of playback) {
+        if (!it || it.__localUpcoming || it.__localAired) continue;
+        const t =
+          Date.parse(
+            it.paused_at ||
+              it.last_watched_at ||
+              (it.progress && it.progress.last_watched_at) ||
+              "",
+          ) || 0;
+        if (t > latestWatchedAt) latestWatchedAt = t;
+      }
+    }
+    // 纯数据驱动：真看了新集，latestWatchedAt 会自动前进，无需再用签名变化
+    // 强行覆盖成 Date.now()（那会在收藏/待看变动时误显示「刚刚」）。
+    const lastSyncAt =
+      latestWatchedAt ||
+      stableSyncAt ||
+      playbackDataTs ||
+      userUpdatedAt ||
+      pbLastCheckAt ||
+      null;
     result.pauseUpdatedAt = lastSyncAt;
     result.continueUpdatedAt = lastSyncAt;
     result.lastSyncAt = lastSyncAt;
@@ -12266,9 +12306,13 @@ function mediaItem(opts) {
       opts.pct != null
         ? `<div class="bar"><div class="bar-fill" style="width:${opts.pct}%"></div></div>`
         : "",
+    jumpAttrs =
+      opts.jumpSeason != null && opts.jumpEpisode != null
+        ? ` data-jump-season="${esc(String(opts.jumpSeason))}" data-jump-episode="${esc(String(opts.jumpEpisode))}"`
+        : "",
     dataAttrs =
       opts.detailType && opts.detailId
-        ? ` data-detail-type="${esc(opts.detailType)}" data-detail-id="${esc(opts.detailId)}" role="button" tabindex="0"`
+        ? ` data-detail-type="${esc(opts.detailType)}" data-detail-id="${esc(opts.detailId)}"${jumpAttrs} role="button" tabindex="0"`
         : "",
     enrichAttrs = opts.enrichKey
       ? ` data-enrich-key="${esc(opts.enrichKey)}"`
@@ -12944,7 +12988,10 @@ function renderContinueItems(upNext, mode = "grid") {
         watchedType && watchedId
           ? `<button class="wl-watched" type="button" data-watched-type="${esc(watchedType)}" data-watched-id="${esc(String(watchedId))}" data-watched-show="${esc(dropShowId != null ? String(dropShowId) : item.show && item.show.ids && item.show.ids.trakt != null ? String(item.show.ids.trakt) : "")}" data-watched-season="${esc(String(epSeason != null ? epSeason : ""))}" data-watched-episode="${esc(String(epNumber != null ? epNumber : ""))}" data-watched-fa="${esc(String(item.__firstAired || (ep && ep.first_aired) || ""))}" aria-label="标记为已看" title="标记为已看">✓</button>`
           : "";
-      const epTitleRaw = ((ep && (ep.title || ep.name)) || "").trim();
+      const epTitleRaw = (
+        (ep && (ep.__zhTitle || ep.title || ep.name)) ||
+        ""
+      ).trim();
       // 占位集名（如 "Episode 16"/"第16集"/"E16"）并非真实剧集名，视为无名隐藏
       const isGenericEpTitle =
         /^(?:episode|ep\.?|e)\s*#?\s*\d+(?:\s*[-:.]\s*\d+)?$/i.test(
@@ -12966,7 +13013,12 @@ function renderContinueItems(upNext, mode = "grid") {
         cwWatchingLine = epLabel;
       }
 
-      const npAttrs = ` data-ep-label="${esc(epLabel)}" data-progress="${typeof playPct === "number" ? playPct : ""}" data-source="${esc(it.source || "")}"`;
+      // 继续观看卡片带上当前季/集，点进详情后可直接定位并高亮这一集
+      const jumpAttrs =
+        !isMovie && epSeason != null && epNumber != null
+          ? ` data-jump-season="${esc(String(epSeason))}" data-jump-episode="${esc(String(epNumber))}"`
+          : "";
+      const npAttrs = ` data-ep-label="${esc(epLabel)}" data-progress="${typeof playPct === "number" ? playPct : ""}" data-source="${esc(it.source || "")}"${jumpAttrs}`;
       return `<div class="cw-card item${clickable}"${dataAttrs}${enrichAttrs}${lockAttr}${npAttrs}${style}><div class="cw-poster">${posterHtml}${playHtml}${footHtml}${barHtml}${watchedHtml}</div><div class="cw-info"><div class="cw-title-row"><span class="cw-title">${esc(showTitle)}</span>${rewatchBadge}${upcomingBadge}${menuHtml}</div>${cwWatchingLine ? `<div class="cw-watching" title="${esc(cwWatchingLine)}">${esc(cwWatchingLine)}</div>` : ""}${(relTimeStr && !isLocalUp) || totalEps != null ? `<div class="cw-meta">${[totalEps != null ? `共${totalEps}集` : "", relTimeStr && !isLocalUp ? relTimeStr : ""].filter(Boolean).join(" · ")}</div>` : ""}</div></div>`;
     }
     return mediaItem({
@@ -12998,6 +13050,9 @@ function renderContinueItems(upNext, mode = "grid") {
       cwMediaId: watchedId,
       cwPlaybackId: playbackId,
       isRewatch: !!item.__isRewatch,
+      // 继续观看 grid 卡片同样带上当前季/集，供详情定位
+      jumpSeason: !isMovie && epSeason != null ? epSeason : null,
+      jumpEpisode: !isMovie && epNumber != null ? epNumber : null,
     });
   });
   return parts.join("");
@@ -14536,14 +14591,12 @@ function __fmtShort(ts){
   var diff=now.getTime()-d.getTime();
   if(diff<60000) return '刚刚';
   if(diff<3600000) return Math.floor(diff/60000)+'分钟前';
-  var hm=p(d.getHours())+':'+p(d.getMinutes());
-  if(d.getFullYear()===now.getFullYear()&&d.getMonth()===now.getMonth()&&d.getDate()===now.getDate()){
-    return hm;
-  }
-  var yesterday=new Date(now.getTime()-86400000);
-  if(d.getFullYear()===yesterday.getFullYear()&&d.getMonth()===yesterday.getMonth()&&d.getDate()===yesterday.getDate()){
-    return '昨天 '+hm;
-  }
+  // 与继续观看卡片口径一致：超过 1 小时仍用相对时间（小时前/天前），
+  // 不再切成 13:27 这种绝对时钟，避免和卡片的「1小时前」对不上。
+  var hrs=Math.floor(diff/3600000);
+  if(hrs<24) return hrs+'小时前';
+  var days=Math.floor(hrs/24);
+  if(days<7) return days+'天前';
   if(d.getFullYear()===now.getFullYear()){
     return (d.getMonth()+1)+'月'+d.getDate()+'日';
   }
@@ -15620,7 +15673,7 @@ document.addEventListener('click', function (e) {
     setTimeout(function () { card.classList.remove('jump-flash'); }, 1600);
   }
 });
-function __loadSeasonEps(block, seasonNum, epTotal, force) {
+function __loadSeasonEps(block, seasonNum, epTotal, force, afterLoad) {
   if (!block || seasonNum == null || seasonNum === '') return;
   var body = block.querySelector('.season-body');
   if (!body) return;
@@ -15654,6 +15707,7 @@ function __loadSeasonEps(block, seasonNum, epTotal, force) {
       body.dataset.epTotal = String(epTotal || 0);
       delete body.dataset.loading;
       __updateSeasonMeta(block);
+      if (typeof afterLoad === 'function') { try { afterLoad(body); } catch (e) {} }
     })
     .catch(function() {
       body.innerHTML = '<div class="modal-error" style="padding:20px">加载失败，请重试</div>';
@@ -16164,8 +16218,8 @@ async function loadGuduoHScroll(category,force){category=category||'剧集';retu
   else start(false);
   window.__reloadDoubanSections=start;
 })();
-let modalLoadingId=0;window.__lastDetailType=null;window.__lastDetailId=null;async function openDetail(type,id,push=true,force=false){const modal=document.getElementById('modal'),body=document.getElementById('modal-body');if(!modal||!body)return;if(window.__stopTrailers)window.__stopTrailers();window.__lastDetailType=type;window.__lastDetailId=id;try{modal.style.removeProperty('display');}catch(e){}modal.classList.remove('closing');modal.classList.add('open');document.body.style.overflow='hidden';if(push&&location.pathname!=='/detail/'+type+'/'+id){try{history.replaceState({detail:true},'','/detail/'+type+'/'+id);}catch(e){}}const reqId=++modalLoadingId;body.innerHTML=__loadingBlock('detail','正在加载详情');body.scrollTop=0;try{const ctrl=typeof AbortController!=='undefined'?new AbortController():null;const timer=ctrl?setTimeout(function(){try{ctrl.abort();}catch(e){}},25000):null;const r=await fetch('/api/detail?type='+encodeURIComponent(type)+'&id='+encodeURIComponent(id)+(force?'&force=1':''),ctrl?{signal:ctrl.signal}:undefined);if(timer)clearTimeout(timer);if(reqId!==modalLoadingId)return;if(!r.ok)throw new Error('HTTP '+r.status);body.innerHTML=await r.text();
-      var __runDefer=function(){if(window.__detailDeferLoad)window.__detailDeferLoad(type);};
+let modalLoadingId=0;window.__lastDetailType=null;window.__lastDetailId=null;async function openDetail(type,id,push=true,force=false){const jumpTarget=window.__detailJumpTarget||null;window.__detailJumpTarget=null;const modal=document.getElementById('modal'),body=document.getElementById('modal-body');if(!modal||!body)return;if(window.__stopTrailers)window.__stopTrailers();window.__lastDetailType=type;window.__lastDetailId=id;try{modal.style.removeProperty('display');}catch(e){}modal.classList.remove('closing');modal.classList.add('open');document.body.style.overflow='hidden';if(push&&location.pathname!=='/detail/'+type+'/'+id){try{history.replaceState({detail:true},'','/detail/'+type+'/'+id);}catch(e){}}const reqId=++modalLoadingId;body.innerHTML=__loadingBlock('detail','正在加载详情');body.scrollTop=0;try{const ctrl=typeof AbortController!=='undefined'?new AbortController():null;const timer=ctrl?setTimeout(function(){try{ctrl.abort();}catch(e){}},25000):null;const r=await fetch('/api/detail?type='+encodeURIComponent(type)+'&id='+encodeURIComponent(id)+(force?'&force=1':''),ctrl?{signal:ctrl.signal}:undefined);if(timer)clearTimeout(timer);if(reqId!==modalLoadingId)return;if(!r.ok)throw new Error('HTTP '+r.status);body.innerHTML=await r.text();
+      var __runDefer=function(){if(window.__detailDeferLoad)window.__detailDeferLoad(type,jumpTarget);};
       if(window.requestIdleCallback)requestIdleCallback(__runDefer,{timeout:600});
       else setTimeout(__runDefer,150);}catch(e){if(reqId!==modalLoadingId)return;body.innerHTML='<div class="modal-error"><p>加载失败，请稍后重试</p><button class="btn-ghost" type="button" style="margin-top:14px" onclick="window.__retryDetail&&window.__retryDetail()">重试</button></div>';}}window.openDetail=openDetail;
 function __skGrid(n){
@@ -16242,12 +16296,12 @@ function __skSummary(){
     +'</div>';
 }
 window.__retryDetail=function(){if(window.__lastDetailType&&window.__lastDetailId)openDetail(window.__lastDetailType,window.__lastDetailId,false);};
-function __detailDeferLoad(type){var wrap=document.getElementById('modal-body');if(!wrap)return;var root=wrap.querySelector('.detail-wrap')||wrap;var tmdbId=root.dataset.tmdbId||'';var imdbId=root.dataset.imdbId||'';var block=wrap.querySelector('.seasons-block');if(block){var body0=block.querySelector('.season-body');var firstOpt=block.querySelector('.season-pick-opt');if(body0&&!body0.dataset.loaded&&!body0.dataset.loading&&firstOpt){firstOpt.classList.add('on');var curEl=block.querySelector('.season-pick-cur');var nameEl0=firstOpt.querySelector('.season-pick-name');if(curEl&&nameEl0)curEl.textContent=nameEl0.textContent;__loadSeasonEps(block,firstOpt.dataset.season,firstOpt.dataset.epTotal);}}var placeholders=wrap.querySelectorAll('[data-defer-section]');if(!placeholders.length)return;var url='/api/detail-extras?type='+encodeURIComponent(type)+'&tmdb='+encodeURIComponent(tmdbId)+'&imdb='+encodeURIComponent(imdbId);fetch(url,{credentials:'same-origin'}).then(function(r){return r.ok?r.json():null;}).then(function(data){if(!data)return;placeholders.forEach(function(el){var section=el.dataset.deferSection;var html=data[section+'Html']||'';if(section==='ratings'){if(html)el.innerHTML=html;else el.remove();return;}var parent=el.closest('.d-section')||el;if(!html){if(section==='trailers'){el.innerHTML='<p class="person-sub" style="padding:8px 0;color:var(--text-mute,#71717a);font-size:.85rem">暂无预告片</p>';el.removeAttribute('data-defer-section');}else{parent.style.display='none';}return;}el.innerHTML=html;el.removeAttribute('data-defer-section');});if(window.__scheduleEnrich)window.__scheduleEnrich();}).catch(function(){placeholders.forEach(function(el){if(el.dataset.deferSection==='ratings'){el.remove();return;}var parent=el.closest('.d-section')||el;parent.style.display='none';});});};
+function __detailDeferLoad(type,jump){var wrap=document.getElementById('modal-body');if(!wrap)return;var root=wrap.querySelector('.detail-wrap')||wrap;var tmdbId=root.dataset.tmdbId||'';var imdbId=root.dataset.imdbId||'';var block=wrap.querySelector('.seasons-block');if(block){var body0=block.querySelector('.season-body');var firstOpt=block.querySelector('.season-pick-opt');var targetOpt=firstOpt;if(jump&&jump.season!=null){var jOpt=block.querySelector('.season-pick-opt[data-season="'+String(Number(jump.season))+'"]');if(jOpt)targetOpt=jOpt;}var afterLoad=null;if(jump&&jump.episode!=null){afterLoad=function(body){try{var card=body&&body.querySelector('.ep-card[data-num="'+String(Number(jump.episode))+'"]');if(!card)return;var olds=body.querySelectorAll('.ep-card.current-ep');for(var oi=0;oi<olds.length;oi++)olds[oi].classList.remove('current-ep');card.classList.add('current-ep');try{card.scrollIntoView({behavior:'smooth',inline:'center',block:'nearest'});}catch(err){if(card.scrollIntoView)card.scrollIntoView();}}catch(err){}};}if(body0&&!body0.dataset.loaded&&!body0.dataset.loading&&targetOpt){var allOpts=block.querySelectorAll('.season-pick-opt');for(var oi=0;oi<allOpts.length;oi++)allOpts[oi].classList.remove('on');targetOpt.classList.add('on');var curEl=block.querySelector('.season-pick-cur');var nameEl0=targetOpt.querySelector('.season-pick-name');if(curEl&&nameEl0)curEl.textContent=nameEl0.textContent;__loadSeasonEps(block,targetOpt.dataset.season,targetOpt.dataset.epTotal,false,afterLoad);}else if(afterLoad&&body0&&body0.dataset.loaded){afterLoad(body0);}}var placeholders=wrap.querySelectorAll('[data-defer-section]');if(!placeholders.length)return;var url='/api/detail-extras?type='+encodeURIComponent(type)+'&tmdb='+encodeURIComponent(tmdbId)+'&imdb='+encodeURIComponent(imdbId);fetch(url,{credentials:'same-origin'}).then(function(r){return r.ok?r.json():null;}).then(function(data){if(!data)return;placeholders.forEach(function(el){var section=el.dataset.deferSection;var html=data[section+'Html']||'';if(section==='ratings'){if(html)el.innerHTML=html;else el.remove();return;}var parent=el.closest('.d-section')||el;if(!html){if(section==='trailers'){el.innerHTML='<p class="person-sub" style="padding:8px 0;color:var(--text-mute,#71717a);font-size:.85rem">暂无预告片</p>';el.removeAttribute('data-defer-section');}else{parent.style.display='none';}return;}el.innerHTML=html;el.removeAttribute('data-defer-section');});if(window.__scheduleEnrich)window.__scheduleEnrich();}).catch(function(){placeholders.forEach(function(el){if(el.dataset.deferSection==='ratings'){el.remove();return;}var parent=el.closest('.d-section')||el;parent.style.display='none';});});};
 window.__detailDeferLoad=__detailDeferLoad;
 function __stopTrailers(){try{var root=document.getElementById('modal-body')||document.getElementById('modal')||document;var frames=root.querySelectorAll('.trailer-frame iframe, iframe[src*="youtube"]');frames.forEach(function(iframe){try{iframe.src='about:blank';}catch(e){}try{iframe.remove();}catch(e){}});var cards=root.querySelectorAll('.trailer-card.playing');cards.forEach(function(c){c.classList.remove('playing');var f=c.querySelector('.trailer-frame');if(f)f.innerHTML='';});var vids=root.querySelectorAll('video');vids.forEach(function(v){try{v.pause();v.removeAttribute('src');v.load();}catch(e){}});}catch(e){}}
 function closeDetail(push=true){const modal=document.getElementById('modal');if(!modal)return;__stopTrailers();modal.classList.remove('open');document.body.style.overflow='';if(push&&location.pathname.startsWith('/detail/')){try{history.replaceState(null,'','/');}catch(e){}}}window.closeDetail=closeDetail;window.__stopTrailers=__stopTrailers;
 document.addEventListener('visibilitychange',function(){if(document.hidden&&window.__stopTrailers)window.__stopTrailers();});
-document.addEventListener('click',(e)=>{const el=e.target.closest('[data-detail-type]');if(!el)return;const t=el.dataset.detailType,i=el.dataset.detailId;if(!t||!i)return;if(e.target.closest('button,a,.ep-check,.d-mark-btn,.d-watchlist-btn,.poster-play,.cal-open-btn,.cal-drop-btn'))return;e.preventDefault();openDetail(t,i);});
+document.addEventListener('click',(e)=>{const el=e.target.closest('[data-detail-type]');if(!el)return;const t=el.dataset.detailType,i=el.dataset.detailId;if(!t||!i)return;if(e.target.closest('button,a,.ep-check,.d-mark-btn,.d-watchlist-btn,.poster-play,.cal-open-btn,.cal-drop-btn'))return;e.preventDefault();const js=el.getAttribute('data-jump-season'),je=el.getAttribute('data-jump-episode');window.__detailJumpTarget=(t==='show'&&js!=null&&je!=null)?{season:Number(js),episode:Number(je)}:null;openDetail(t,i);});
 document.addEventListener('click',(e)=>{const mb=document.getElementById('modal-body');if(!mb||!mb.contains(e.target))return;const inner=e.target.closest('.detail-hero');if(!inner)return;if(e.target.closest('button,a,.item,.ep-card,.season-pick'))return;const rect=inner.getBoundingClientRect();const y=e.clientY-rect.top;if(y<70)closeDetail();},true);
 document.addEventListener('keydown',(e)=>{if(e.key!=='Escape')return;const sc=document.getElementById('show-cal-modal');if(sc&&sc.classList.contains('open')){closeShowCal();return;}closeDetail();});
 document.addEventListener('click',(e)=>{if(e.target.closest('.ep-check'))return;const ep=e.target.closest('.ep-card');if(!ep)return;const url=ep.dataset.traktUrl;if(!url)return;e.preventDefault();e.stopPropagation();window.open(url,'_blank','noopener');});
@@ -17932,6 +17986,16 @@ html[data-theme="light"] .seasons-block .season-body {
 .ep-card.jump-flash .ep-card-still {
   animation: epJumpFlash 1.5s ease;
   border-radius: 14px;
+}
+/* 继续观看定位到的当前集：紫色描边常驻，不随时间消失、不叠加闪烁动画 */
+.ep-card.current-ep .ep-card-still {
+  box-shadow: 0 0 0 3px var(--accent, #7c3aed);
+  border-radius: 14px;
+  animation: none;
+}
+.ep-card.current-ep .ep-card-title {
+  color: var(--accent, #7c3aed);
+  font-weight: 600;
 }
 
 .hero-left {
