@@ -1,4 +1,4 @@
-const APP_VERSION = "26.12.09.1.7";
+const APP_VERSION = "26.12.09.2.0";
 const APP_JS_VERSION = APP_VERSION;
 const APP_CSS_VERSION = APP_VERSION;
 
@@ -10027,12 +10027,21 @@ async function handleHomeData(request, env, ctx) {
 
       pbLastCheckAt = Date.now();
     }
-    // 更新时间以「数据自身时间戳」为准，跨请求稳定：
-    //   - 数据没变：playbackDataTs 沿用缓存 _ts，显示上次真正变化的时间；
-    //   - 数据真变了：playbackDataTs=now，显示「刚刚」。
-    // 不再优先用 pbLastCheckAt——它实时拉取时取 now、缓存时取 sync.at，
-    // 会在「刚刚 / N分钟前」之间来回跳（且 sync.at 现在只在实质变化时落 KV）。
-    const lastSyncAt = playbackDataTs || userUpdatedAt || pbLastCheckAt || null;
+    // 更新时间以「上次数据实质变化的时间」为准，跨请求稳定：
+    // writeSyncState 已去重——只有 sig / watchedAt / playbackTs 真变化才更新 at，
+    // 内容没变时 syncState.at 保持不变，不会跳成「刚刚」。
+    // playbackDataTs 实时拉取时 age 可能被算成 0 而误判成「刚刚」，故降为兜底。
+    // 仅当本次请求确实检测到签名变化（数据刚变）才立刻显示「刚刚」。
+    const stableSyncAt =
+      syncState && Number.isFinite(Number(syncState.at)) && Number(syncState.at) > 0
+        ? Number(syncState.at)
+        : 0;
+    const sigChangedNow = !!(
+      actSig && actSig.sig && syncState && syncState.sig && actSig.sig !== syncState.sig
+    );
+    const lastSyncAt = sigChangedNow
+      ? Date.now()
+      : stableSyncAt || playbackDataTs || userUpdatedAt || pbLastCheckAt || null;
     result.pauseUpdatedAt = lastSyncAt;
     result.continueUpdatedAt = lastSyncAt;
     result.lastSyncAt = lastSyncAt;
