@@ -1,4 +1,4 @@
-const APP_VERSION = "26.12.09.1.3";
+const APP_VERSION = "26.12.09.1.4";
 const APP_JS_VERSION = APP_VERSION;
 const APP_CSS_VERSION = APP_VERSION;
 
@@ -73,7 +73,7 @@ function traktAuthUa() {
 }
 
 function appUserAgent() {
-  return `MineTrakt/${APP_VERSION} (+https://trakt.real-mrtang.workers.dev; Cloudflare-Worker)`;
+  return `MineTrakt/${APP_VERSION} (+https://trakt.yx1314.ccwu.cc; Cloudflare-Worker)`;
 }
 
 function browserFetchHeaders() {
@@ -11779,7 +11779,8 @@ function pickPausedShowEntry(list, traktId) {
   );
   const top = mine[0];
   const pct = typeof top.progress === "number" ? top.progress : null;
-  if (pct == null || pct <= 0 || pct >= 90) return null;
+  // 高进度（含接近看完）也应算「正在看」；仅过滤无进度或已完成(100%)的条目
+  if (pct == null || pct <= 0 || pct >= 100) return null;
   return top;
 }
 
@@ -13311,7 +13312,30 @@ function renderDetailFragment(d) {
       : "";
     return `<div class="d-status done d-status-progress"><div class="d-status-row"><div class="d-status-icon">▶</div><div class="d-status-body"><div class="d-status-title">${esc(title)}</div><div class="d-status-sub">${esc(sub)}</div></div></div><div class="bar"><div class="bar-fill" style="width:${pi.playPct != null ? pi.playPct : 0}%"></div></div></div>`;
   };
+  // 兜底：单剧进度 API 无数据时，从全量已看清单（剧集列表 ✓ 的数据源）统计本剧已看集数
+  const watchedFallback = () => {
+    if (!watchedEpIds || traktId == null) return null;
+    const byShow =
+      watchedEpIds.__byShow && typeof watchedEpIds.__byShow === "object"
+        ? watchedEpIds.__byShow
+        : null;
+    const key = String(traktId);
+    let count = 0;
+    if (byShow && byShow[key]) {
+      for (const seasonMap of Object.values(byShow[key])) {
+        if (seasonMap && typeof seasonMap === "object")
+          count += Object.keys(seasonMap).length;
+      }
+    }
+    if (!count) return null;
+    const lastAt =
+      watchedEpIds.__showLastAt && watchedEpIds.__showLastAt[key]
+        ? watchedEpIds.__showLastAt[key]
+        : null;
+    return { count, lastAt };
+  };
   let statusHtml = "";
+  const wfFallback = !isMovie ? watchedFallback() : null;
   if (isMovie) {
     if (movieWatched) {
       const playsPart = movieWatched.plays ? `${movieWatched.plays} 次 · ` : "";
@@ -13365,6 +13389,11 @@ function renderDetailFragment(d) {
     statusHtml = `<div class="d-status done d-status-progress"><div class="d-status-row"><div class="d-status-icon">▶</div><div class="d-status-body"><div class="d-status-title">${esc(title)}</div><div class="d-status-sub">${esc(sub)}</div></div></div><div class="bar"><div class="bar-fill" style="width:${barPct}%"></div></div></div>`;
   } else if (!isMovie && pausedEpInfo()) {
     statusHtml = pausedStatusHtml();
+  } else if (!isMovie && wfFallback) {
+    // 单剧进度没数据，但已看清单里有记录 → 用已看清单兜底，避免「有✓却说未观看」
+    const parts = [`已看 ${wfFallback.count} 集`];
+    if (wfFallback.lastAt) parts.push("上次 " + fmtRelative(wfFallback.lastAt));
+    statusHtml = `<div class="d-status done"><div class="d-status-icon">✓</div><div class="d-status-body"><div class="d-status-title">已观看</div><div class="d-status-sub">${esc(parts.join(" · "))}</div></div></div>`;
   } else if (!isMovie && d.progressUnknown) {
 
     const sec = Number(d.coolingSec) || 0;
