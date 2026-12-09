@@ -1,4 +1,4 @@
-const APP_VERSION = "26.12.09.1.6";
+const APP_VERSION = "26.12.09.1.7";
 const APP_JS_VERSION = APP_VERSION;
 const APP_CSS_VERSION = APP_VERSION;
 
@@ -10027,7 +10027,12 @@ async function handleHomeData(request, env, ctx) {
 
       pbLastCheckAt = Date.now();
     }
-    const lastSyncAt = pbLastCheckAt || playbackDataTs || userUpdatedAt || null;
+    // 更新时间以「数据自身时间戳」为准，跨请求稳定：
+    //   - 数据没变：playbackDataTs 沿用缓存 _ts，显示上次真正变化的时间；
+    //   - 数据真变了：playbackDataTs=now，显示「刚刚」。
+    // 不再优先用 pbLastCheckAt——它实时拉取时取 now、缓存时取 sync.at，
+    // 会在「刚刚 / N分钟前」之间来回跳（且 sync.at 现在只在实质变化时落 KV）。
+    const lastSyncAt = playbackDataTs || userUpdatedAt || pbLastCheckAt || null;
     result.pauseUpdatedAt = lastSyncAt;
     result.continueUpdatedAt = lastSyncAt;
     result.lastSyncAt = lastSyncAt;
