@@ -1,4 +1,4 @@
-const APP_VERSION = "26.12.09.3.0";
+const APP_VERSION = "26.12.10.1.1";
 const APP_JS_VERSION = APP_VERSION;
 const APP_CSS_VERSION = APP_VERSION;
 
@@ -4377,6 +4377,16 @@ function applyPbImage(j, imgMap) {
   if (rec.e && j.ep) j.ep.__zhTitle = rec.e;
   j.entry.__tmdbId = j.tmdbId;
   if (j.ep) j.ep.__tmdbId = j.tmdbId;
+  // 旧缓存只有封面(still)、没有集名中文(e)时，仍要进入富化流程补集名，
+  // 否则以前缓存过的卡片会一直停在英文集名。
+  if (
+    j.kind === "tv" &&
+    j.ep &&
+    j.season != null &&
+    j.number != null &&
+    !rec.e
+  )
+    return false;
   return true;
 }
 
@@ -9618,7 +9628,7 @@ async function handleHomeData(request, env, ctx) {
           lastGoodKey: CK.lastGood.playback(userKey),
           staleRetention: USER_SHORT_STALE_RETENTION,
         }),
-      );
+      ).catch(() => null);
       try {
         const rawPaused =
           rawPb && Array.isArray(rawPb.paused) ? rawPb.paused : [];
@@ -9904,6 +9914,29 @@ async function handleHomeData(request, env, ctx) {
   const gapMs = 0;
   await runLimited(taskFns, concurrency, gapMs);
   const actSig = await actSigP.catch(() => null);
+
+  // 强刷（Ctrl+F5）时前端会并发打多路请求，播放任务若在赋值前某步抛异常，
+  // 会被 runLimited 静默吞掉，playback 停在 null → 首页误报「继续观看加载失败」。
+  // 这里在渲染前兜一次底：直接从 KV 主缓存 / last-good 恢复一份可用列表。
+  if (wantPlayback && playback == null && userKey && env && env.TMDB_CACHE && !kvIsDown()) {
+    try {
+      for (const rk of [CK.playback(userKey), CK.lastGood.playback(userKey)]) {
+        const raw = await env.TMDB_CACHE.get(rk, kvReadOpts(rk, env));
+        const v = raw && raw.data !== undefined ? raw.data : raw;
+        if (!v || v.miss) continue;
+        const restored = mergeContinueLists(
+          Array.isArray(v.paused) ? v.paused : [],
+          Array.isArray(v.upNext) ? v.upNext : [],
+          20,
+        );
+        if (restored && restored.length) {
+          playback = restored;
+          playbackSrc.fromCache = true;
+          break;
+        }
+      }
+    } catch {}
+  }
 
   if (wantPlayback) {
     const liveOk = playbackSrc.fromCache === false;
@@ -10439,6 +10472,23 @@ async function refreshWatchDataForUser(env, ctx, rec) {
       },
     );
     result.parts.playback = !!(rawPb && !rawPb.__error);
+
+    // 后台预热继续观看的富化缓存（中文剧名/集名、封面图）。
+    // 这样客户端下次打开直接读 KV 里的富化结果，中文立即显示，
+    // 不必等首屏 800ms 竞态里现场拉 TMDB（超时就先渲染英文/占位图）。
+    if (result.parts.playback && rawPb && !rawPb.__error) {
+      try {
+        const seed = []
+          .concat(Array.isArray(rawPb.paused) ? rawPb.paused : [])
+          .concat(Array.isArray(rawPb.upNext) ? rawPb.upNext : []);
+        if (seed.length) {
+          await attachContinueStillsForPlayback(seed, env, ctx, userKey, {
+            maxFetch: 12,
+          });
+          result.parts.playbackEnriched = true;
+        }
+      } catch (_) {}
+    }
 
     // 已看剧集 / 已看电影（复用现有函数，force=true 强制写 KV）
     await getWatchedEpisodeIds(headers, env, ctx, userKey, true).catch(() => null);
