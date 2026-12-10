@@ -1,4 +1,4 @@
-const APP_VERSION = "26.12.11.2.0";
+const APP_VERSION = "26.12.11.3.0";
 const APP_JS_VERSION = APP_VERSION;
 const APP_CSS_VERSION = APP_VERSION;
 
@@ -294,6 +294,10 @@ const AUTOSYNC_REFRESH_TTL = 7200;                    // 后台刷新写入缓�
 
 const SIG_CHECK_INTERVAL_MINUTES = 8;
 const PLAYBACK_FRESH_SEC = SIG_CHECK_INTERVAL_MINUTES * 60;
+// 前端「停留页面自动轮询」周期（分钟）。
+// 与 SIG_CHECK_INTERVAL_MINUTES 解耦：后者还决定后端 VIEW 数据新鲜度阈值，
+// 直接改会连带影响缓存判定，所以这里独立一个常量。
+const HOME_POLL_MINUTES = 15;
 const CC_NO_STORE = "no-store";
 const CT_JSON = "application/json; charset=utf-8";
 const CT_HTML = "text/html; charset=utf-8";
@@ -4752,14 +4756,37 @@ function mergeContinueLists(
       "";
     return Date.parse(t) || 0;
   }
-  function isDropped(entry) {
-    if (!dropped || !dropped.size) return false;
-    const show = entry && entry.show;
-    const movie = entry && entry.movie;
+  function showIdOf(entry) {
+    if (!entry) return null;
+    const show = entry.show;
+    const movie = entry.movie;
     const id =
       (show && show.ids && show.ids.trakt) ||
       (movie && movie.ids && movie.ids.trakt);
+    return id == null ? null : Number(id);
+  }
+  function isDropped(entry) {
+    if (!dropped || !dropped.size) return false;
+    const id = showIdOf(entry);
     return id != null && dropped.has(Number(id));
+  }
+  // 弃看之后又出现了更新的播放进度 → 说明用户其实又在看了，
+  // 自动撤销弃看，让它回到继续观看（旧逻辑里 autoUndrop 从来没被写入，
+  // 导致一旦弃看就永久消失）。
+  function isRevivedAfterDrop(entry) {
+    const id = showIdOf(entry);
+    if (id == null) return false;
+    const atMap = dropped && dropped.__at;
+    if (!atMap || typeof atMap !== "object") return false;
+    const atMs = Number(atMap[String(id)] || atMap[id] || 0);
+    if (!Number.isFinite(atMs) || atMs <= 0) return false;
+    const raw =
+      (entry && entry.paused_at) ||
+      (entry && entry.last_watched_at) ||
+      (entry && entry.progress && entry.progress.last_watched_at) ||
+      "";
+    const at = Date.parse(raw);
+    return Number.isFinite(at) && at > atMs;
   }
   function isFinishedPlayback(entry) {
     if (!entry) return false;
@@ -4812,13 +4839,25 @@ function mergeContinueLists(
       typeof entry.progress === "number" && !!entry.paused_at && !entry.__localUpcoming && !entry.__localAired;
     if (isOfficialPlayback) {
 
-      if (isDropped(entry)) return markSkip("dropped");
+      if (isDropped(entry)) {
+        if (isRevivedAfterDrop(entry)) {
+          const sid = showIdOf(entry);
+          if (sid != null) autoUndrop.add(sid);
+        } else {
+          return markSkip("dropped");
+        }
+      }
 
       if (hideMap && isCwHiddenEntry(entry, hideMap)) return markSkip("hidden");
       return false;
     }
     if (isDropped(entry)) {
-      return markSkip("dropped");
+      if (isRevivedAfterDrop(entry)) {
+        const sid = showIdOf(entry);
+        if (sid != null) autoUndrop.add(sid);
+      } else {
+        return markSkip("dropped");
+      }
     }
     if (
       movieWatched &&
@@ -8340,11 +8379,10 @@ async function getDroppedShowIds(headers, env, ctx, userKey) {
   const key = `dropped:${userKey || "anon"}`;
   const now = Date.now();
   const mem = __droppedShowIdsMem.get(key);
-  if (mem && now - mem.ts < DROPPED_MEM_TTL)
-    return new Set(mem.ids.map(Number));
+  if (mem && now - mem.ts < DROPPED_MEM_TTL) return droppedIdsToSet(mem);
   const negAt = __droppedShowIdsNegative.get(key);
   if (negAt && now - negAt < DROPPED_NEGATIVE_TTL) {
-    if (mem) return new Set(mem.ids.map(Number));
+    if (mem) return droppedIdsToSet(mem);
     return new Set();
   }
   const data = await cachedJSON(
@@ -8359,6 +8397,8 @@ async function getDroppedShowIds(headers, env, ctx, userKey) {
       }
       traktBudgetTake(userKey);
       const ids = new Set();
+      // dropped_at：Trakt 记录「什么时候被弃看」，用于判断弃看之后是否又有新进度
+      const at = {};
       try {
 
         for (const mediaType of ["show", "movie"]) {
@@ -8381,7 +8421,11 @@ async function getDroppedShowIds(headers, env, ctx, userKey) {
           for (const it of arr) {
             const obj = (it && (it.show || it.movie)) || null;
             const id = obj && obj.ids && obj.ids.trakt;
-            if (id) ids.add(Number(id));
+            if (id) {
+              ids.add(Number(id));
+              const dts = it && it.dropped_at ? Date.parse(it.dropped_at) : NaN;
+              if (Number.isFinite(dts) && dts > 0) at[Number(id)] = dts;
+            }
           }
           if (arr.length < 100) break;
         }
@@ -8392,7 +8436,7 @@ async function getDroppedShowIds(headers, env, ctx, userKey) {
 
         traktBudgetRelease();
       }
-      return { ids: [...ids] };
+      return { ids: [...ids], at };
     },
     {
 
@@ -8406,7 +8450,8 @@ async function getDroppedShowIds(headers, env, ctx, userKey) {
   );
   if (data && Array.isArray(data.ids)) {
     const ids = data.ids.map(Number);
-    __droppedShowIdsMem.set(key, { ids, ts: now });
+    const at = data.at && typeof data.at === "object" ? data.at : {};
+    __droppedShowIdsMem.set(key, { ids, at, ts: now });
     __droppedShowIdsNegative.delete(key);
     if (__droppedShowIdsMem.size > 500) {
       const it = __droppedShowIdsMem.keys();
@@ -8415,7 +8460,7 @@ async function getDroppedShowIds(headers, env, ctx, userKey) {
         if (k) __droppedShowIdsMem.delete(k);
       }
     }
-    return new Set(ids);
+    return droppedIdsToSet({ ids, at });
   }
   __droppedShowIdsNegative.set(key, now);
   if (__droppedShowIdsNegative.size > 500) {
@@ -8425,7 +8470,7 @@ async function getDroppedShowIds(headers, env, ctx, userKey) {
       if (k) __droppedShowIdsNegative.delete(k);
     }
   }
-  if (mem) return new Set(mem.ids.map(Number));
+  if (mem) return droppedIdsToSet(mem);
   return new Set();
 }
 const USER_STATE_KV_TTL = 300;
@@ -8500,16 +8545,39 @@ async function writeSyncState(env, ctx, userKey, patch, persist = true) {
   }
   kvRemember(key, { data: next, _ts: Date.now() });
   if (!coreChanged && prev.sig) return;
-  kvPutJSON(env, ctx, key, { data: next }, 86400 * 7, false);
+  // TTL 30 天：syncState 只在数据真的变化时写，短 TTL 会让「长期没新观看」的用户
+  // 因基线过期而被判定为「首次同步」，从而每隔一段时间就误报「刚刚」。
+  kvPutJSON(env, ctx, key, { data: next }, 86400 * 30, false);
 }
 
 function userStateCacheKey(userKey) {
   return `us:v1:${userKey || "anon"}`;
 }
 
+function droppedIdsToSet(src) {
+  const arr = Array.isArray(src)
+    ? src
+    : src && Array.isArray(src.ids)
+      ? src.ids
+      : [];
+  const set = new Set(arr.map(Number).filter(Number.isFinite));
+  const at =
+    !Array.isArray(src) && src && src.at && typeof src.at === "object"
+      ? src.at
+      : null;
+  if (at) set.__at = at;
+  return set;
+}
+
 function droppedStateToSet(state) {
-  const arr = state && Array.isArray(state.droppedIds) ? state.droppedIds : [];
-  return new Set(arr.map(Number).filter(Number.isFinite));
+  if (!state) return new Set();
+  if (Array.isArray(state)) return droppedIdsToSet(state);
+  const set = droppedIdsToSet(
+    Array.isArray(state.droppedIds) ? state.droppedIds : [],
+  );
+  if (state.droppedAt && typeof state.droppedAt === "object")
+    set.__at = state.droppedAt;
+  return set;
 }
 
 function watchedStateToSet(watched) {
@@ -8569,6 +8637,7 @@ async function getUserStateBundle(headers, env, ctx, userKey, force = false) {
       }
       const bundle = {
         droppedIds: droppedSet ? [...droppedSet].map(Number) : [],
+        droppedAt: (droppedSet && droppedSet.__at) || {},
         watched,
         hideMap:
           hideMapRaw &&
@@ -9476,9 +9545,9 @@ async function handleHomeData(request, env, ctx) {
 
   const needUserSig =
     wantPlayback || wantWatchlist || wantCalendar || wantHistory;
-  // 跟踪「本次请求是否真的和 Trakt 通信过」：
-  // 签名检查走网络（actSigSrc.fromCache === false）或进度真正 live 拉取，
-  // 都说明数据刚刚对过账 —— 更新时间应反映这一刻。
+  // 口径：「更新时间」= 数据最后一次真的变化的时刻，不是本次和 Trakt 对账的时刻。
+  // 只是问了 Trakt（签名缓存过期重新拉、或进度缓存过期重新拉）并不代表有新数据，
+  // 这种情况必须保留上一次的变化时间，否则每次打开都会显示「刚刚」。
   const actSigSrc = { fromCache: null, age: 0 };
   const actSigP = needUserSig
     ? getUserActivitySig(
@@ -9494,7 +9563,8 @@ async function handleHomeData(request, env, ctx) {
   let sigBaselineNeeded = false;
   let activityUnchanged = false;
   let pbLastCheckAt = null;
-  let syncLiveAt = 0;
+  // 只有签名真的变了（观看/待看/收藏有变化，或首次建立基线）才写入这一刻
+  let syncDataChangedAt = 0;
   let pbWantLive = !!force;
 
   let watchedBypass = false;
@@ -9510,16 +9580,20 @@ async function handleHomeData(request, env, ctx) {
     let hasBaseline = false;
     try {
       const sigEarly = await actSigP;
-      // 签名来自网络 = 本次真的问了 Trakt，记下这个时刻作为「最后同步时间」。
-      if (actSigSrc.fromCache === false) syncLiveAt = Date.now();
       if (sigEarly && sigEarly.sig) {
         const last =
           syncState && typeof syncState.sig === "string" ? syncState.sig : null;
         if (last === null) {
+          // 首次建立基线（换了账号 / 状态过期）：数据第一次对齐，算一次变化
           sigBaselineNeeded = true;
+          syncDataChangedAt = Date.now();
         } else {
           hasBaseline = true;
-          if (last !== sigEarly.sig) sigChanged = true;
+          if (last !== sigEarly.sig) {
+            sigChanged = true;
+            // 签名变化才是「真的有新数据」，这一刻才配刷新「更新时间」
+            syncDataChangedAt = Date.now();
+          }
         }
       }
     } catch {}
@@ -10066,18 +10140,17 @@ async function handleHomeData(request, env, ctx) {
   }
 
   if (wantPlayback) {
-    const liveOk = playbackSrc.fromCache === false;
     const patch = {};
 
     const lastSig = syncState && typeof syncState.sig === "string" ? syncState.sig : null;
     const sigNew = !!(actSig && actSig.sig && actSig.sig !== lastSig);
-    if (liveOk) {
-      patch.at = Date.now();
-      if (!syncLiveAt) syncLiveAt = patch.at;
-    }
     if (sigNew) {
       patch.sig = actSig.sig;
       if (actSig.watchedAt) patch.watchedAt = actSig.watchedAt;
+      // at 记的是「数据变化时刻」，只在签名变化（真的有新数据）时更新。
+      // 缓存过期重新拉取不算变化，写进去会让「更新时间」谎报「刚刚」。
+      patch.at = Date.now();
+      if (!syncDataChangedAt) syncDataChangedAt = patch.at;
     }
     // 只在签名变化或真正拉到新数据时写一次，避免每台设备每次打开都写 KV
     if (Object.keys(patch).length) {
@@ -10095,15 +10168,9 @@ async function handleHomeData(request, env, ctx) {
     result.cooling = 0;
   }
 
-  const liveSources = [
-    playbackSrc,
-    metaSrc,
-    watchlistSrc,
-    calendarSrc,
-    historySrc,
-  ];
-  const anyLive = liveSources.some((s) => s && s.fromCache === false);
-  const userUpdatedAt = anyLive ? Date.now() : null;
+  // 注意：本次有没有真的问上游（fromCache === false）不代表有新数据。
+  // 更新时间只认 syncDataChangedAt，否则前端把 userUpdatedAt 当兜底又会显示「刚刚」。
+  const userUpdatedAt = syncDataChangedAt || null;
   if (userUpdatedAt) result.userUpdatedAt = userUpdatedAt;
   if (wantPlayback) {
     const pbList = Array.isArray(playback) ? playback : [];
@@ -10235,23 +10302,17 @@ async function handleHomeData(request, env, ctx) {
         if (t > latestWatchedAt) latestWatchedAt = t;
       }
     }
-    // FIX(v2): 页面打开 / 手动刷新时，只要本次请求真的和 Trakt 对过账
-    // （签名检查或进度拉取走了网络），「更新时间」就应反映这一刻（显示「刚刚」），
-    // 而不是继续观看数据里可能很久以前的观看时间。
-    // 之前只认 playbackSrc.fromCache === false 太脆弱：签名变化会删 KV 并拉新数据，
-    // 但 KV 删除是最终一致的，紧接着的读仍可能命中旧值 → fromCache 还是 true
-    // → 又退回 latestWatchedAt（「20 小时前 / 1 天前」）。
-    // 现在改为以 syncLiveAt（本次真实网络同步发生的时间）为第一优先。
-    const liveSyncAt = syncLiveAt || (gotLive ? Date.now() : 0);
-    // 没和 Trakt 通信时：取「最后一次有数据变化的时间」——
+    // 「更新时间」= 最后一次数据真的变化的时刻。
+    // v3: 之前把「本次和 Trakt 对过账」（签名检查走网络 / 进度缓存过期重拉）
+    // 当成更新时间，导致每次打开（playback 缓存 20 分钟就过期）都显示「刚刚」。
+    // 现在只认 syncDataChangedAt：签名真的变了，或首次建立基线，才取这一刻。
+    const liveSyncAt = syncDataChangedAt;
+    // 没有变化时：取「最后一次有数据变化的时间」——
     // 继续观看里最新一集的观看时间 与 syncState.at（上次数据变化落盘时间）取大者。
     const dataSeenAt = Math.max(latestWatchedAt || 0, stableSyncAt || 0);
     const lastSyncAt =
       liveSyncAt ||
       dataSeenAt ||
-      playbackDataTs ||
-      userUpdatedAt ||
-      pbLastCheckAt ||
       null;
     result.pauseUpdatedAt = lastSyncAt;
     result.continueUpdatedAt = lastSyncAt;
@@ -15189,7 +15250,7 @@ function pageTail() {
       if(!box)continue;
       el.setAttribute('data-cw-mq','1');
       var w=sp.scrollWidth||0;
-      if(w<=box+2)continue;
+      if(w<=box)continue;
       var sh=Math.round(box-w);
       if(sh>=0)continue;
       var dur=Math.abs(sh)/16;
@@ -15309,11 +15370,13 @@ function __rememberCwTimes(d){
     // 只进不退：旧响应（缓存口径）不能把已知的「刚同步过」覆盖回去
     if(window.__mtSyncAt && __n<window.__mtSyncAt)return;
     window.__mtSyncAt = __n;
-    try{var payload={ts:window.__mtSyncAt, _exp:Date.now()+86400e3*30};localStorage.setItem('mt:syncAt', JSON.stringify(payload));}catch(e){}
+    try{var payload={ts:window.__mtSyncAt, _exp:Date.now()+86400e3*30};localStorage.setItem('mt:syncAtV2', JSON.stringify(payload));}catch(e){}
   }
 }
 function __loadCwTimesFromLs(){
-  try{var v=localStorage.getItem('mt:syncAt');if(!v)return;var o=JSON.parse(v);if(!o||(o._exp&&o._exp<Date.now()))return;if(o.ts&&isFinite(Number(o.ts)))window.__mtSyncAt=Number(o.ts);}catch(e){}
+  // v2：旧 key 里存的可能是「打开页面的时刻」（伪造的刚刚），直接丢弃重建。
+  try{var v=localStorage.getItem('mt:syncAtV2');if(v){var o=JSON.parse(v);if(o&&!(o._exp&&o._exp<Date.now())&&o.ts&&isFinite(Number(o.ts)))window.__mtSyncAt=Number(o.ts);}}catch(e){}
+  try{localStorage.removeItem('mt:syncAt');}catch(e){}
 }
 __loadCwTimesFromLs();
 function __setUpdatedAt(source,ageSec,dataTs){
@@ -15324,8 +15387,16 @@ function __setUpdatedAt(source,ageSec,dataTs){
     best=Number(dataTs);
   } else if(window.__mtSyncAt){
     best=window.__mtSyncAt;
-  } else {
-    best=Date.now();
+  }
+  if(best===null){
+    // 还不知道任何「数据变化时间」时不要伪造「刚刚」，
+    // 否则每次冷启动（localStorage 没值）都会先闪一下「刚刚」。
+    // 这里给个中性占位，等真实数据回来再显示。
+    el.textContent='同步中';
+    el.title='正在获取同步时间';
+    el.classList.remove('flash','src-live');
+    el.classList.add('src-cache');
+    return;
   }
   // 「最后同步时间」同一会话内只进不退：多路 part 响应 / 强制刷新会先后带回
   // 不同口径的时间戳，若让较旧的值覆盖新值，就会出现「刚显示刚刚，又变回 1 天前」。
@@ -15538,7 +15609,7 @@ var wanted=[curPart];
 var loaded=window.__loadedParts||{};
 try{if(window.__partDebounceAt)delete window.__partDebounceAt[curPart];delete(__partDebounceAt||{})[curPart];}catch(e){}
 for(var i=0;i<wanted.length;i++){var part=wanted[i];if(i>0){var gap=cooling>0?Math.min(Math.max(GAP_LIMIT,cooling*1000+2000),8000):GAP_OK;await new Promise(function(r){setTimeout(r,gap);});}var d=null;try{d=await __enqueueTrakt(function(){return fetchPart(part,true);});}catch(e){d=null;}if(!d){failCount++;continue;}var isCache=false;if(part==='playback'&&d.playbackSource==='cache')isCache=true;if(part==='meta'&&d.metaSource==='cache')isCache=true;if(part==='calendar'&&d.calendarSource==='cache')isCache=true;if(part==='watchlist'&&d.watchlistSource==='cache')isCache=true;if(isCache)cacheCount++;else okCount++;if(part==='playback'){pbSeen=true;if(d&&d.activityUnchanged===true)pbUnchanged=true;if(d&&d.refreshBlocked&&d.refreshHint&&!blockedHint)blockedHint=String(d.refreshHint);applyPlayback(d);try{lsSet('mt:pb',d,MT_PB_SNAP_TTL);}catch(e){}}else if(part==='meta'){applyMeta(d,false);}else if(part==='watchlist'||part==='calendar'||part==='history'){__applyPart(part,d);__savePartSnap(part,d);}window.__loadedParts[part]=d;if(__partFailed(d)){try{delete window.__loadedParts[part];}catch(e){}}if(d.rateLimited===true||(Number(d.cooling)>0&&d.rateLimited!==false)){hitLimit=true;cooling=Math.max(cooling,Number(d.cooling)||0);window.__traktCoolingUntil=Date.now()+Math.max(30,cooling)*1000;}}if(failCount&&!okCount&&!cacheCount){__errToast('刷新失败',new Error('无法连接，请检查网络后重试'));}else if(blockedHint&&blockedHint.indexOf('主动限速')>=0){__toast(blockedHint,{type:'warn',duration:4500});}else if(hitLimit&&cooling>0){__toast('Trakt 限流约 '+cooling+' 秒，已显示缓存数据',{type:'warn',duration:4200});}else if(hitLimit){__toast('上游繁忙，已显示缓存数据',{type:'warn',duration:3200});}else if(blockedHint){__toast(blockedHint,{type:'warn',duration:4500});}else if(okCount&&!failCount){__toast('已刷新观看数据',{type:'success',duration:1800});}else if(pbSeen&&pbUnchanged&&!okCount){__toast('已是最新，暂无更新',{type:'info',duration:2000});try{__setUpdatedAt('nochange');}catch(e){}}else if(failCount||cacheCount){__toast('已更新（部分来自缓存）',{type:'info',duration:2800});}else{__toast('已刷新观看数据',{type:'success',duration:1800});}if(window.__scheduleEnrich)window.__scheduleEnrich();}catch(e){__errToast('刷新失败',e);}finally{if(btn)btn.classList.remove('loading');if(span)span.textContent=oldText;window.__forceRefreshing=false;}};
-function startHomeData(){loadHomeData({silent:false});}if(document.readyState==='loading'){document.addEventListener('DOMContentLoaded',startHomeData);}else{startHomeData();}var REFRESH_MS=${SIG_CHECK_INTERVAL_MINUTES}*60*1000;var __lastRefreshAt=Date.now();if(REFRESH_MS>0){setInterval(function(){if(Date.now()-__lastUserAct<20000)return;silentRefresh();},REFRESH_MS);document.addEventListener('visibilitychange',function(){if(document.hidden)return;if(Date.now()-__lastRefreshAt<180*1000)return;silentRefresh('visible');});}})();
+function startHomeData(){loadHomeData({silent:false});}if(document.readyState==='loading'){document.addEventListener('DOMContentLoaded',startHomeData);}else{startHomeData();}var REFRESH_MS=${HOME_POLL_MINUTES}*60*1000;var __lastRefreshAt=Date.now();if(REFRESH_MS>0){var __pollTimer=0;var __pollTick=function(){if(Date.now()-__lastUserAct<20000){clearTimeout(__pollTimer);__pollTimer=setTimeout(__pollTick,30000);return;}silentRefresh();};setInterval(__pollTick,REFRESH_MS);document.addEventListener('visibilitychange',function(){if(document.hidden)return;if(Date.now()-__lastRefreshAt<180*1000)return;silentRefresh('visible');});}})();
 `;
 }
 
