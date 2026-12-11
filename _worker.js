@@ -1,4 +1,4 @@
-const APP_VERSION = "26.12.11.3.0";
+const APP_VERSION = "26.12.11.3.1";
 const APP_JS_VERSION = APP_VERSION;
 const APP_CSS_VERSION = APP_VERSION;
 
@@ -13407,6 +13407,9 @@ function renderContinueItems(upNext, mode = "grid") {
     if (candidates.length) totalEps = Math.max.apply(null, candidates);
     if (totalEps != null && epNumber != null && Number(epNumber) > totalEps)
       totalEps = Math.floor(Number(epNumber));
+    // 周更/连载剧集的 aired_episodes 只是「当前已播出的集数」，追到最新一集并不等于大结局。
+    // 只有剧集状态确认为已完结/已取消时，才允许把「看到最后一集」判定为「结局」。
+    const showFinished = !isMovie && calShowIsFinished(show, null);
 
     let remainEps = null;
     if (
@@ -13481,7 +13484,7 @@ function renderContinueItems(upNext, mode = "grid") {
     if (epLabel) {
       watchingLine =
         totalEps != null && totalEps > 0
-          ? `${epLabel} · 共${totalEps}集`
+          ? `${epLabel} · ${showFinished ? `共${totalEps}集` : `更新至第${totalEps}集`}`
           : epLabel;
     } else if (isMovie && playPct != null) {
       watchingLine = `已看 ${playPct}%`;
@@ -13555,6 +13558,7 @@ function renderContinueItems(upNext, mode = "grid") {
       let footRightCls = footRight === "新" ? " is-new" : "";
       if (
         !isLocalUp &&
+        showFinished &&
         epNumber != null &&
         totalEps != null &&
         Number(epNumber) >= totalEps
@@ -13626,7 +13630,7 @@ function renderContinueItems(upNext, mode = "grid") {
           ? ` data-jump-season="${esc(String(epSeason))}" data-jump-episode="${esc(String(epNumber))}"`
           : "";
       const npAttrs = ` data-ep-label="${esc(epLabel)}" data-progress="${typeof playPct === "number" ? playPct : ""}" data-source="${esc(it.source || "")}"${jumpAttrs}`;
-      return `<div class="cw-card item${clickable}"${dataAttrs}${enrichAttrs}${lockAttr}${npAttrs}${style}><div class="cw-poster">${posterHtml}${playHtml}${footHtml}${barHtml}${watchedHtml}</div><div class="cw-info"><div class="cw-title-row"><span class="cw-title">${esc(showTitle)}</span>${rewatchBadge}${upcomingBadge}${menuHtml}</div>${cwWatchingLine ? `<div class="cw-watching" title="${esc(cwWatchingLine)}"><span>${esc(cwWatchingLine)}</span></div>` : ""}${(relTimeStr && !isLocalUp) || totalEps != null ? `<div class="cw-meta">${[totalEps != null ? `共${totalEps}集` : "", relTimeStr && !isLocalUp ? relTimeStr : ""].filter(Boolean).join(" · ")}</div>` : ""}</div></div>`;
+      return `<div class="cw-card item${clickable}"${dataAttrs}${enrichAttrs}${lockAttr}${npAttrs}${style}><div class="cw-poster">${posterHtml}${playHtml}${footHtml}${barHtml}${watchedHtml}</div><div class="cw-info"><div class="cw-title-row"><span class="cw-title">${esc(showTitle)}</span>${rewatchBadge}${upcomingBadge}${menuHtml}</div>${cwWatchingLine ? `<div class="cw-watching" title="${esc(cwWatchingLine)}"><span>${esc(cwWatchingLine)}</span></div>` : ""}${(relTimeStr && !isLocalUp) || totalEps != null ? `<div class="cw-meta">${[totalEps != null ? (showFinished ? `共${totalEps}集` : `更新至第${totalEps}集`) : "", relTimeStr && !isLocalUp ? relTimeStr : ""].filter(Boolean).join(" · ")}</div>` : ""}</div></div>`;
     }
     return mediaItem({
       poster: coverImg || e.poster,
