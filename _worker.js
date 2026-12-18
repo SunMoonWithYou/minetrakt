@@ -1,4 +1,4 @@
-const APP_VERSION = "26.12.16.1.1";
+const APP_VERSION = "26.12.18.1.0";
 const APP_CSS_VERSION = APP_VERSION;
 const TRAKT_AUTH = "https://auth.trakt.tv";
 const TRAKT_API = "https://api.trakt.tv";
@@ -16,6 +16,50 @@ const THEME_COLOR_LIGHT = "#ffffff";
 const THEME_STORAGE_KEY = "mt:theme";
 const BJ_OFFSET_MS = 8 * 3600 * 1000;
 const BJ_WD_NAMES = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
+/** Per-request player preference (set from cookie in handleFetch) */
+let __REQ_PLAYER = "infuse";
+function setRequestPlayerFromRequest(request) {
+  __REQ_PLAYER = "infuse";
+  try {
+    const cookie = (request && request.headers && request.headers.get("Cookie")) || "";
+    const m = cookie.match(/(?:^|;\s*)mt_player=(libra|infuse)(?:;|$)/);
+    if (m) __REQ_PLAYER = m[1];
+  } catch (e) {}
+}
+function getRequestPlayer() {
+  return __REQ_PLAYER === "libra" ? "libra" : "infuse";
+}
+function buildPlayHrefFromIds(type, tmdbId, season, episode, play) {
+  const id = Math.floor(Number(tmdbId));
+  if (!Number.isFinite(id) || id <= 0) return null;
+  if (getRequestPlayer() === "libra") {
+    let url =
+      "https://link.libraplayer.net/detail?type=" +
+      (type === "movie" ? "movie" : "tv") +
+      "&tmdb=" +
+      id;
+    if (type !== "movie") {
+      const s = season != null ? Math.floor(Number(season)) : null;
+      if (s != null && Number.isFinite(s) && s >= 0) {
+        url += "&season=" + s;
+        const e = episode != null ? Math.floor(Number(episode)) : null;
+        if (e != null && Number.isFinite(e) && e > 0) url += "&episode=" + e;
+      }
+    }
+    return url;
+  }
+  if (type === "movie") return "infuse://movie/" + id + (play ? "?play" : "");
+  let s = season != null ? Math.floor(Number(season)) : 1;
+  if (!Number.isFinite(s) || s < 0) s = 1;
+  const e = episode != null ? Math.floor(Number(episode)) : null;
+  if (e != null && Number.isFinite(e) && e > 0)
+    return "infuse://series/" + id + "-" + s + "-" + e + (play ? "?play" : "");
+  return "infuse://series/" + id + "-" + s;
+}
+function playLabel(view) {
+  if (getRequestPlayer() === "libra") return view ? "在 Libra 中打开" : "在 Libra 中打开";
+  return view ? "在 Infuse 中查看" : "在 Infuse 中播放";
+}
 function bjFromMs(ms) {
   return new Date(Number(ms) + BJ_OFFSET_MS);
 }
@@ -2198,6 +2242,7 @@ async function trimCache(cache, maxEntries) {
   } catch (e) {}
 }`;
 async function handleFetch(request, env, ctx) {
+    setRequestPlayerFromRequest(request);
     const url = new URL(request.url),
       path = url.pathname;
     if (path === "/" || path === "") return handleSplash();
@@ -10300,6 +10345,20 @@ function renderHomeSkeleton(initialDetail, profileHint) {
     <div class="me-section" data-melist="progress"><div class="me-section-head"><h2 class="me-section-title">进度</h2><button class="me-more-btn" type="button" data-goto="progress"><span>查看更多</span><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></button></div><div class="h-scroll-wrap"><div class="h-scroll me-hscroll" id="me-list-progress"><div class="me-list-sk"><span></span><span></span><span></span><span></span><span></span><span></span></div></div></div></div>
     <div class="me-section" data-melist="history"><div class="me-section-head"><h2 class="me-section-title">历史</h2><button class="me-more-btn" type="button" data-goto="history"><span>查看更多</span><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></button></div><div class="h-scroll-wrap"><div class="h-scroll me-hscroll" id="me-list-history"><div class="me-list-sk"><span></span><span></span><span></span><span></span><span></span><span></span></div></div></div></div>
   </div>
+  <div class="me-settings-card">
+    <div class="me-settings-head">播放器</div>
+    <div class="me-settings-desc">点击海报播放时跳转的 App，可随时切换</div>
+    <div class="player-pref" id="player-pref" role="radiogroup" aria-label="播放器">
+      <button type="button" class="player-opt" data-player="infuse" role="radio" aria-checked="false">
+        <span class="player-opt-name">Infuse</span>
+        <span class="player-opt-check" aria-hidden="true"></span>
+      </button>
+      <button type="button" class="player-opt" data-player="libra" role="radio" aria-checked="false">
+        <span class="player-opt-name">Libra</span>
+        <span class="player-opt-check" aria-hidden="true"></span>
+      </button>
+    </div>
+  </div>
   </div>
 </div></section><nav class="tabs"><i class="tab-pill" id="tab-pill" aria-hidden="true"></i><button class="tab active" data-tab="playback"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5L12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/><path d="M9.5 21v-6h5v6"/></svg><span>首页</span></button><button class="tab" data-tab="me"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="3.6"/><path d="M4.8 20c1.1-4 3.9-6.1 7.2-6.1s6.1 2.1 7.2 6.1"/></svg><span>我的</span></button><button class="tab" data-tab="search"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/></svg><span>搜索</span></button></nav></div><div id="list-modal" class="list-modal"><div class="list-modal-backdrop" onclick="closeListModal()"></div><div class="list-modal-panel"><div class="list-modal-head"><h3 class="list-modal-title" id="list-modal-title"></h3><button type="button" class="list-modal-close" onclick="closeListModal()" aria-label="关闭">×</button></div><div class="list-modal-body" id="list-modal-body"></div></div></div><div id="summary-modal" class="summary-modal" role="dialog" aria-modal="true" aria-label="观看小结"><div class="summary-backdrop" onclick="window.__closeSummary()"></div><div class="summary-panel"><div class="summary-head"><h2 class="summary-title">观看小结</h2><button type="button" class="summary-close" onclick="window.__closeSummary()" aria-label="关闭">×</button></div><div id="summary-modal-body" class="summary-body"><div class="pane-loading has-sk" style="padding:18px 0">${skeletonHtml(3, true)}<div class="loading-note">正在统计</div></div></div></div></div><div id="person-modal" class="person-modal"><div class="person-backdrop" onclick="closePerson()"></div><div class="person-panel"><div class="person-panel-head"><div class="person-panel-name" id="person-modal-name"></div><button class="person-close" onclick="closePerson()" aria-label="关闭">×</button></div><div class="person-panel-body" id="person-modal-body"></div></div></div><div id="confirm-modal" class="confirm-modal" role="dialog" aria-modal="true" aria-labelledby="confirm-title" style="display:none"><div class="confirm-backdrop"></div><div class="confirm-panel"><div class="confirm-icon" id="confirm-icon">?</div><div class="confirm-title" id="confirm-title"></div><div class="confirm-msg" id="confirm-msg"></div><div class="confirm-actions"><button class="confirm-btn confirm-cancel" id="confirm-cancel" type="button">取消</button><button class="confirm-btn confirm-ok" id="confirm-ok" type="button">确定</button></div></div></div><div id="modal" class="modal"><div class="modal-backdrop" onclick="closeDetail()"></div><div class="modal-panel"><div class="modal-shell"><button class="modal-close" onclick="closeDetail()" aria-label="关闭"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg></button><div class="modal-body" id="modal-body"></div></div></div></div><div id="show-cal-modal" class="show-cal-modal"><div class="show-cal-backdrop" onclick="closeShowCal()"></div><div class="show-cal-panel"><div class="show-cal-head"><div class="show-cal-name" id="show-cal-name"></div><button class="show-cal-close" onclick="closeShowCal()" aria-label="关闭">×</button></div><div class="show-cal-info" id="show-cal-info"></div><div class="show-cal-nav"><button onclick="calShiftMonth(-1)" aria-label="上个月">‹</button><div id="show-cal-month">—</div><button onclick="calShiftMonth(1)" aria-label="下个月">›</button></div><div class="show-cal-weekdays"><span>日</span><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span></div><div class="show-cal-grid" id="show-cal-grid"></div><div class="show-cal-legend"><span class="legend-item"><i class="legend-dot legend-past"></i>已播出</span><span class="legend-item"><i class="legend-dot legend-today"></i>今天</span><span class="legend-item"><i class="legend-dot legend-future"></i>待播出</span></div><div class="show-cal-detail" id="show-cal-detail"></div></div></div><script src="/app.js?v=${appJsVer()}" defer><\/script>${boot}`;
 }
@@ -12238,7 +12297,7 @@ function mediaItem(opts) {
         ? `<div class="cw-actions"><button type="button" class="cw-act-btn" data-cw-hide data-cw-drop-id="${esc(String(opts.dropShowId))}" data-cw-name="${esc(opts.title || "")}" data-cw-season="${esc(String(opts.cwSeason != null ? opts.cwSeason : ""))}" data-cw-episode="${esc(String(opts.cwEpisode != null ? opts.cwEpisode : ""))}" data-cw-media-type="${esc(opts.cwMediaType || "")}" data-cw-media-id="${esc(opts.cwMediaId != null ? String(opts.cwMediaId) : "")}" data-cw-playback-id="${esc(opts.cwPlaybackId != null ? String(opts.cwPlaybackId) : "")}">移除进度</button><button type="button" class="cw-act-btn danger" data-cw-drop data-cw-drop-id="${esc(String(opts.dropShowId))}" data-cw-name="${esc(opts.title || "")}">弃看剧集</button></div>`
         : "",
     playHtml = opts.playHref
-      ? `<a class="poster-play" href="${esc(opts.playHref)}" rel="noopener" aria-label="在 Infuse 中播放" title="在 Infuse 中播放" onclick="event.stopPropagation()"><svg viewBox="0 0 24 24" width="26" height="26" fill="currentColor" stroke="none"><path d="M8 5.14v13.72a1 1 0 0 0 1.5.86l11.04-6.86a1 1 0 0 0 0-1.72L9.5 4.28A1 1 0 0 0 8 5.14z"/></svg></a>`
+      ? `<a class="poster-play" href="${esc(opts.playHref)}" rel="noopener" aria-label="${esc(playLabel(false))}" title="${esc(playLabel(false))}" onclick="event.stopPropagation()"><svg viewBox="0 0 24 24" width="26" height="26" fill="currentColor" stroke="none"><path d="M8 5.14v13.72a1 1 0 0 0 1.5.86l11.04-6.86a1 1 0 0 0 0-1.72L9.5 4.28A1 1 0 0 0 8 5.14z"/></svg></a>`
       : "",
     bar =
       opts.pct != null
@@ -12460,7 +12519,7 @@ function buildInfuseHrefForContinue(item) {
       movie.ids && movie.ids.tmdb,
       movie.tmdb,
     );
-    if (mid) return `infuse://movie/${mid}?play`;
+    if (mid) return buildPlayHrefFromIds("movie", mid, null, null, true);
     return null;
   }
   const show = item.show || {};
@@ -12482,12 +12541,12 @@ function buildInfuseHrefForContinue(item) {
   const s = Number(season);
   const e = Number(number);
   if (Number.isFinite(s) && s >= 0 && Number.isFinite(e) && e > 0) {
-    return `infuse://series/${tmdbId}-${Math.floor(s)}-${Math.floor(e)}`;
+    return buildPlayHrefFromIds("show", tmdbId, s, e, true);
   }
   if (Number.isFinite(s) && s >= 0) {
-    return `infuse://series/${tmdbId}-${Math.floor(s)}`;
+    return buildPlayHrefFromIds("show", tmdbId, s, null, false);
   }
-  return `infuse://series/${tmdbId}-1`;
+  return buildPlayHrefFromIds("show", tmdbId, 1, null, false);
 }
 function renderContinueItems(upNext, mode = "grid") {
   if (mode === true) mode = "fragment";
@@ -12833,7 +12892,12 @@ function renderContinueItems(upNext, mode = "grid") {
       watchedId = item.episode.ids.trakt;
     }
     let playHref = buildInfuseHrefForContinue(item);
-    if (playHref && playPct != null && playHref.indexOf("?") < 0) {
+    if (
+      playHref &&
+      playPct != null &&
+      playHref.indexOf("infuse://") === 0 &&
+      playHref.indexOf("?") < 0
+    ) {
       playHref += "?play";
     }
     const dropShowId = !isMovie && show.ids && show.ids.trakt
@@ -12855,7 +12919,7 @@ function renderContinueItems(upNext, mode = "grid") {
         ? `<img src="${tmdbProxyUrl(coverImg)}" loading="lazy" decoding="async" alt="" onerror="this.style.display='none';this.nextElementSibling.style.display='flex';"><div class="poster-ph" style="display:none"><span>${isMovie ? "🎬" : "📺"}</span></div>`
         : `<div class="poster-ph"><span>${isMovie ? "🎬" : "📺"}</span></div>`;
       const playHtml = playHref
-        ? `<a class="poster-play" href="${esc(playHref)}" rel="noopener" aria-label="在 Infuse 中播放" title="在 Infuse 中播放" onclick="event.stopPropagation()"><svg viewBox="0 0 24 24" width="26" height="26" fill="currentColor" stroke="none"><path d="M8 5.14v13.72a1 1 0 0 0 1.5.86l11.04-6.86a1 1 0 0 0 0-1.72L9.5 4.28A1 1 0 0 0 8 5.14z"/></svg></a>`
+        ? `<a class="poster-play" href="${esc(playHref)}" rel="noopener" aria-label="${esc(playLabel(false))}" title="${esc(playLabel(false))}" onclick="event.stopPropagation()"><svg viewBox="0 0 24 24" width="26" height="26" fill="currentColor" stroke="none"><path d="M8 5.14v13.72a1 1 0 0 0 1.5.86l11.04-6.86a1 1 0 0 0 0-1.72L9.5 4.28A1 1 0 0 0 8 5.14z"/></svg></a>`
         : "";
       const footLeftHtml = runtimeLabel
         ? `<span class="cw-foot-left">${esc(runtimeLabel)}</span>`
@@ -13538,9 +13602,9 @@ function renderDetailFragment(d) {
     else
       barBtns += `<button class="d-act d-act-wl" type="button" data-wl-add-detail="${esc(String(wlTmdbId))}" data-wl-add-detail-type="${isMovie ? "movie" : "show"}" title="加入待看">${iconBm}</button>`;
   }
-  let infuseHref = "";
+  let playHref = "";
   if (isMovie && tmdb && tmdb.id) {
-    infuseHref = `infuse://movie/${tmdb.id}?play`;
+    playHref = buildPlayHrefFromIds("movie", tmdb.id, null, null, true);
   } else if (!isMovie && tmdb && tmdb.id) {
     let seasonForLink = 1;
     try {
@@ -13566,10 +13630,10 @@ function renderDetailFragment(d) {
         }
       }
     } catch (_) {}
-    infuseHref = `infuse://series/${tmdb.id}-${seasonForLink}`;
+    playHref = buildPlayHrefFromIds("show", tmdb.id, seasonForLink, null, false);
   }
-  if (infuseHref)
-    barBtns += `<a class="d-act d-act-play" href="${esc(infuseHref)}" rel="noopener" title="在 Infuse 中查看">${iconPlay}</a>`;
+  if (playHref)
+    barBtns += `<a class="d-act d-act-play" href="${esc(playHref)}" rel="noopener" title="${esc(playLabel(true))}">${iconPlay}</a>`;
   if (tmdb && tmdb.id) {
     const tmdbUrl = isMovie
       ? `https://www.themoviedb.org/movie/${tmdb.id}`
@@ -13787,8 +13851,10 @@ function renderSeasonEpisodes(
       let playHtml = "";
       const sid = Number(tmdbShowId);
       if (Number.isFinite(sid) && sid > 0 && num != null) {
-        const href = `infuse://series/${Math.floor(sid)}-${Number(seasonNum)}-${Number(num)}?play`;
-        playHtml = `<a class="poster-play ep-poster-play" href="${esc(href)}" rel="noopener" title="在 Infuse 中播放" aria-label="播放" onclick="event.stopPropagation()">${iconPlay}</a>`;
+        const href = buildPlayHrefFromIds("show", sid, seasonNum, num, true);
+        if (href) {
+          playHtml = `<a class="poster-play ep-poster-play" href="${esc(href)}" rel="noopener" title="${esc(playLabel(false))}" aria-label="播放" onclick="event.stopPropagation()">${iconPlay}</a>`;
+        }
       }
       const checkSvg = `<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12.5l5 5L20 6.5"/></svg>`;
       const checkAttrs = epId
@@ -15102,6 +15168,138 @@ function __applyTheme(t){var dark=__resolveDark(t);var d=document.documentElemen
 window.__applyTheme=__applyTheme;window.__getTheme=__getTheme;
 window.cycleTheme=function(){var cur=__getTheme();var next=__THEME_CYCLE[(__THEME_CYCLE.indexOf(cur)+1)%__THEME_CYCLE.length];try{localStorage.setItem(__THEME_KEY,next);}catch(e){}__applyTheme(next);if(window.__toast)__toast('已切换主题：'+__THEME_LABEL[next],{type:'info',duration:1500});};
 (function(){__applyTheme(__getTheme());try{var mq=matchMedia('(prefers-color-scheme: dark)');var onChange=function(){if(__getTheme()==='system')__applyTheme('system');};if(mq.addEventListener)mq.addEventListener('change',onChange);else if(mq.addListener)mq.addListener(onChange);}catch(e){}})();
+function __getPlayerPref(){
+  try{
+    var v=localStorage.getItem('mt:player');
+    if(v==='libra'||v==='infuse')return v;
+  }catch(e){}
+  return 'infuse';
+}
+function __setPlayerPref(p){
+  if(p!=='libra'&&p!=='infuse')return;
+  try{localStorage.setItem('mt:player',p);}catch(e){}
+  try{document.cookie='mt_player='+p+';path=/;max-age=31536000;SameSite=Lax';}catch(e){}
+}
+function __paintPlayerPref(){
+  try{
+    var cur=__getPlayerPref();
+    var wrap=document.getElementById('player-pref');
+    if(!wrap)return;
+    var btns=wrap.querySelectorAll('.player-opt');
+    for(var i=0;i<btns.length;i++){
+      var on=btns[i].getAttribute('data-player')===cur;
+      btns[i].setAttribute('aria-pressed',on?'true':'false');
+      btns[i].setAttribute('aria-checked',on?'true':'false');
+    }
+  }catch(e){}
+}
+function __infuseToLibra(href){
+  try{
+    if(!href)return null;
+    href=String(href);
+    if(href.indexOf('infuse://')!==0)return null;
+    var rest=href.slice(9);
+    var q=rest.indexOf('?');
+    if(q>=0)rest=rest.slice(0,q);
+    var type='', tid=0, season=null, episode=null;
+    if(rest.indexOf('movie/')===0){
+      type='movie';
+      tid=parseInt(rest.slice(6),10);
+    }else if(rest.indexOf('series/')===0){
+      type='tv';
+      var parts=rest.slice(7).split('-');
+      tid=parseInt(parts[0],10);
+      if(parts.length>=2)season=parseInt(parts[1],10);
+      if(parts.length>=3)episode=parseInt(parts[2],10);
+    }else return null;
+    if(!(tid>0))return null;
+    var url='https://link.libraplayer.net/detail?type='+type+'&tmdb='+tid;
+    if(type==='tv'&&season!=null&&season>=0){
+      url+='&season='+season;
+      if(episode!=null&&episode>0)url+='&episode='+episode;
+    }
+    return url;
+  }catch(e){}
+  return null;
+}
+function __applyPlayHrefs(root){
+  try{
+    var pref=__getPlayerPref();
+    var list=[];
+    if(root&&root.matches&&root.matches('a.poster-play, a.d-act-play'))list=[root];
+    else{
+      var scope=root&&root.querySelectorAll?root:document;
+      list=scope.querySelectorAll?Array.prototype.slice.call(scope.querySelectorAll('a.poster-play, a.d-act-play')):[];
+    }
+    for(var i=0;i<list.length;i++){
+      var a=list[i];
+      var cur=a.getAttribute('href')||'';
+      if(cur.indexOf('infuse://')===0)a.setAttribute('data-infuse-href',cur);
+      var infuse=a.getAttribute('data-infuse-href')||'';
+      if(!infuse&&cur.indexOf('infuse://')===0)infuse=cur;
+      if(!infuse)continue;
+      if(pref==='libra'){
+        var lib=__infuseToLibra(infuse);
+        if(lib)a.setAttribute('href',lib);
+      }else{
+        a.setAttribute('href',infuse);
+      }
+    }
+  }catch(e){}
+}
+function __watchPlayLinks(){
+  try{
+    __applyPlayHrefs(document);
+    if(window.__playLinkObs)return;
+    var obs=new MutationObserver(function(muts){
+      for(var i=0;i<muts.length;i++){
+        var m=muts[i];
+        if(m.type!=='childList')continue;
+        for(var j=0;j<m.addedNodes.length;j++){
+          var n=m.addedNodes[j];
+          if(n.nodeType===1)__applyPlayHrefs(n);
+        }
+      }
+    });
+    obs.observe(document.documentElement,{childList:true,subtree:true});
+    window.__playLinkObs=obs;
+  }catch(e){}
+}
+// Capture-phase intercept: runs BEFORE inline onclick stopPropagation
+document.addEventListener('click',function(e){
+  try{
+    var t=e.target;
+    if(!t||!t.closest)return;
+    var prefBtn=t.closest('#player-pref .player-opt');
+    if(prefBtn){
+      var p=prefBtn.getAttribute('data-player');
+      if(p==='infuse'||p==='libra'){
+        __setPlayerPref(p);
+        __paintPlayerPref();
+        __applyPlayHrefs(document);
+        if(window.__toast)__toast('已切换播放器：'+(p==='libra'?'Libra':'Infuse'),{type:'info',duration:1600});
+      }
+      return;
+    }
+    if(__getPlayerPref()!=='libra')return;
+    var a=t.closest('a.poster-play, a.d-act-play');
+    if(!a)return;
+    var raw=a.getAttribute('data-infuse-href')||a.getAttribute('href')||'';
+    var lib=__infuseToLibra(raw);
+    if(!lib && raw.indexOf('link.libraplayer.net')>=0)return; // already libra
+    if(!lib)return;
+    e.preventDefault();
+    e.stopPropagation();
+    if(e.stopImmediatePropagation)e.stopImmediatePropagation();
+    location.href=lib;
+  }catch(err){}
+},true);
+(function(){
+  try{__paintPlayerPref();}catch(e){}
+  try{__watchPlayLinks();}catch(e){}
+  setTimeout(function(){try{__applyPlayHrefs(document);}catch(e){}},500);
+  setTimeout(function(){try{__applyPlayHrefs(document);}catch(e){}},2000);
+})();
 var AUTOSYNC_LS='mt:autosync';var __autosyncOn=false;
 function __autosyncPaint(on){__autosyncOn=!!on;try{var b=document.getElementById('btn-autosync');var lb=document.getElementById('autosync-label');var ic=document.getElementById('autosync-icon');if(b){b.classList.toggle('is-on',__autosyncOn);b.setAttribute('aria-pressed',__autosyncOn?'true':'false');b.setAttribute('aria-label','自动更新：'+(__autosyncOn?'已开启':'关闭'));b.title=__autosyncOn?'服务器自动更新已开启（每小时）· 点击关闭':'服务器自动更新（默认关闭）· 点击开启后每小时自动更新';}if(lb)lb.textContent='自动';if(ic){ic.style.color=__autosyncOn?'var(--accent,#a78bfa)':'';}}catch(e){}}
 window.toggleAutoSync=function(){var next=!__autosyncOn;var btn=document.getElementById('btn-autosync');if(btn)btn.classList.add('loading');fetch('/api/autosync',{method:'POST',credentials:'same-origin',cache:'no-store',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled:next})}).then(function(r){if(r.status===401){location.href='/login';return null;}if(!r.ok)throw new Error('HTTP '+r.status);return r.json();}).then(function(d){if(!d)return;if(d.error)throw new Error(d.error);var ready=d.tokenReady!==false;__autosyncPaint(!!d.enabled);try{localStorage.setItem(AUTOSYNC_LS,d.enabled?'1':'0');}catch(e){}if(window.__toast)window.__toast(d.message||(__autosyncOn?'已开启自动更新':'已关闭自动更新'),{type:ready?'success':'warn',duration:ready?2400:3600});}).catch(function(e){if(window.__toast)window.__toast('设置失败，请稍后重试',{type:'warn',duration:2600});}).finally(function(){if(btn)btn.classList.remove('loading');});};
@@ -17990,6 +18188,24 @@ html .login-wrap .login-brand{color:#fff;}.btn-primary{background:var(--brand-gr
 .me-hub{padding:10px 0 22px;width:100%;}
 .me-stat-card{position:relative;overflow:hidden;border-radius:22px;padding:22px 24px;margin-bottom:26px;border:1px solid rgba(167,139,250,.35);background:linear-gradient(120deg,rgba(139,124,246,.26) 0%,rgba(167,139,250,.16) 45%,rgba(96,165,250,.14) 100%);box-shadow:var(--glass-shadow-sm);}
 .me-stat-card::before{content:"";position:absolute;right:-30px;top:-80px;width:240px;height:240px;border-radius:50%;background:radial-gradient(circle,rgba(196,181,253,.35),transparent 70%);pointer-events:none;}
+.me-settings-card{margin:22px 0 8px;padding:16px 16px 12px;border-radius:16px;border:1px solid rgba(167,139,250,.22);background:rgba(167,139,250,.06);}
+.me-settings-head{font-size:.9rem;font-weight:750;color:var(--text);line-height:1.25;}
+.me-settings-desc{font-size:.72rem;color:var(--text-dim);margin:4px 0 12px;line-height:1.35;}
+.player-pref{display:flex;flex-direction:column;gap:8px;}
+.player-opt{appearance:none;-webkit-appearance:none;display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;margin:0;padding:13px 14px;border-radius:14px;border:1px solid rgba(255,255,255,.08);background:rgba(0,0,0,.18);color:var(--text);font-family:inherit;cursor:pointer;text-align:left;transition:border-color .15s,background .15s,box-shadow .15s;-webkit-tap-highlight-color:transparent;}
+.player-opt-main{display:flex;flex-direction:column;gap:3px;min-width:0;}
+.player-opt-name{font-size:.88rem;font-weight:750;line-height:1.2;}
+.player-opt-sub{font-size:.68rem;font-weight:500;color:var(--text-dim);line-height:1.25;}
+.player-opt-check{flex:0 0 auto;width:20px;height:20px;border-radius:50%;border:2px solid rgba(255,255,255,.18);position:relative;background:transparent;}
+.player-opt[aria-pressed="true"],.player-opt[aria-checked="true"]{border-color:rgba(167,139,250,.55);background:rgba(167,139,250,.14);box-shadow:0 0 0 1px rgba(167,139,250,.12);}
+.player-opt[aria-pressed="true"] .player-opt-check,.player-opt[aria-checked="true"] .player-opt-check{border-color:#a78bfa;background:linear-gradient(135deg,#7c3aed,#a78bfa);}
+.player-opt[aria-pressed="true"] .player-opt-check::after,.player-opt[aria-checked="true"] .player-opt-check::after{content:"";position:absolute;left:6px;top:3px;width:5px;height:9px;border:solid #fff;border-width:0 2px 2px 0;transform:rotate(45deg);}
+.player-opt:hover{border-color:rgba(167,139,250,.35);}
+html[data-theme="light"] .me-settings-card{background:rgba(124,58,237,.05);border-color:rgba(124,58,237,.16);}
+html[data-theme="light"] .player-opt{background:rgba(255,255,255,.7);border-color:rgba(0,0,0,.08);}
+html[data-theme="light"] .player-opt-check{border-color:rgba(0,0,0,.15);}
+html[data-theme="light"] .player-opt[aria-pressed="true"],html[data-theme="light"] .player-opt[aria-checked="true"]{background:rgba(124,58,237,.08);border-color:rgba(124,58,237,.35);}
+
 .me-user{position:relative;z-index:1;display:flex;align-items:center;gap:14px;padding-bottom:20px;border-bottom:1px solid rgba(167,139,250,.22);}
 .me-avatar{flex:0 0 58px;width:58px;height:58px;border-radius:50%;overflow:hidden;display:flex;align-items:center;justify-content:center;background:linear-gradient(135deg,#7c3aed,#a78bfa);color:#fff;box-shadow:0 6px 18px rgba(124,58,237,.4),inset 0 0 0 2px rgba(255,255,255,.55);}
 .me-avatar img{width:100%;height:100%;object-fit:cover;display:block;}.me-avatar .hero-avatar-ph{display:flex;align-items:center;justify-content:center;width:100%;height:100%;}
