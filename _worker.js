@@ -1,4 +1,4 @@
-const APP_VERSION = "26.12.18.1.0";
+const APP_VERSION = "26.12.19.1.0";
 const APP_CSS_VERSION = APP_VERSION;
 const TRAKT_AUTH = "https://auth.trakt.tv";
 const TRAKT_API = "https://api.trakt.tv";
@@ -10,6 +10,7 @@ const DOUBAN_SEARCH = "https://search.douban.com/movie/subject_search";
 const DOUBAN_API = "https://raw.githubusercontent.com/MakkaPakka518/List/main/data/douban-hot.json";
 const THEATER_API = "https://raw.githubusercontent.com/MakkaPakka518/List/main/data/theater-data.json";
 const GUDUO_API = "https://raw.githubusercontent.com/MakkaPakka518/List/main/data/guduo-hot.json";
+const QQ_TEASER_API = "https://raw.githubusercontent.com/MakkaPakka518/List/main/data/qq-teaser.json";
 const APP_NAME = "MineTrakt";
 const THEME_COLOR = "#050505";
 const THEME_COLOR_LIGHT = "#ffffff";
@@ -22,17 +23,20 @@ function setRequestPlayerFromRequest(request) {
   __REQ_PLAYER = "infuse";
   try {
     const cookie = (request && request.headers && request.headers.get("Cookie")) || "";
-    const m = cookie.match(/(?:^|;\s*)mt_player=(libra|infuse)(?:;|$)/);
+    const m = cookie.match(/(?:^|;\s*)mt_player=(libra|infuse|eplayerx)(?:;|$)/);
     if (m) __REQ_PLAYER = m[1];
   } catch (e) {}
 }
 function getRequestPlayer() {
-  return __REQ_PLAYER === "libra" ? "libra" : "infuse";
+  const p = __REQ_PLAYER;
+  if (p === "libra" || p === "eplayerx") return p;
+  return "infuse";
 }
 function buildPlayHrefFromIds(type, tmdbId, season, episode, play) {
   const id = Math.floor(Number(tmdbId));
   if (!Number.isFinite(id) || id <= 0) return null;
-  if (getRequestPlayer() === "libra") {
+  const player = getRequestPlayer();
+  if (player === "libra") {
     let url =
       "https://link.libraplayer.net/detail?type=" +
       (type === "movie" ? "movie" : "tv") +
@@ -48,6 +52,14 @@ function buildPlayHrefFromIds(type, tmdbId, season, episode, play) {
     }
     return url;
   }
+  if (player === "eplayerx") {
+    return (
+      "eplayerx://tmdb-info/detail?id=" +
+      id +
+      "&type=" +
+      (type === "movie" ? "movie" : "tv")
+    );
+  }
   if (type === "movie") return "infuse://movie/" + id + (play ? "?play" : "");
   let s = season != null ? Math.floor(Number(season)) : 1;
   if (!Number.isFinite(s) || s < 0) s = 1;
@@ -57,7 +69,9 @@ function buildPlayHrefFromIds(type, tmdbId, season, episode, play) {
   return "infuse://series/" + id + "-" + s;
 }
 function playLabel(view) {
-  if (getRequestPlayer() === "libra") return view ? "在 Libra 中打开" : "在 Libra 中打开";
+  const player = getRequestPlayer();
+  if (player === "libra") return "在 Libra 中打开";
+  if (player === "eplayerx") return "在 EplayerX 中打开";
   return view ? "在 Infuse 中查看" : "在 Infuse 中播放";
 }
 function bjFromMs(ms) {
@@ -326,6 +340,7 @@ const SEASON_KV_TTL_LIVE = 86400;
 const DOUBAN_KV_TTL = 24 * 3600;
 const THEATER_KV_TTL = 24 * 3600;
 const GUDUO_KV_TTL = 24 * 3600;
+const QQ_TEASER_KV_TTL = 24 * 3600;
 const PLATFORM_KV_TTL = 12 * 3600;
 const PUBLIC_STALE_RETENTION = 48 * 3600;
 const KV_STALE_RETENTION = 86400 * 5;
@@ -458,6 +473,7 @@ const CK = {
   douban: "douban:v1:all",
   theater: "theater:v1:all",
   guduo: "guduo:v1:all",
+  qqTeaser: "qq-teaser:v1:all",
   platform: (id, page, media) => `plat:${id}:${media}:p${page}`,
   platformPreviews: "plat:pv:v1",
   uidRt: (rt) => `uid:rt:${rt}`,
@@ -2298,6 +2314,8 @@ async function handleFetch(request, env, ctx) {
     if (path === "/api/theater-list")
       return handleTheaterList(request, env, ctx);
     if (path === "/api/guduo-list") return handleGuduoList(request, env, ctx);
+    if (path === "/api/qq-teaser-list")
+      return handleQqTeaserList(request, env, ctx);
     if (path === "/api/platform-list")
       return handlePlatformList(request, env, ctx);
     if (path === "/api/watchlist/add" && request.method === "POST")
@@ -5139,7 +5157,14 @@ function isUsableBoardPayload(data) {
     if (!keys.length) return false;
     let hasItems = false;
     for (const k of keys) {
-      if (k === "last_updated" || k === "updated_at" || k === "source") continue;
+      if (
+        k === "last_updated" ||
+        k === "updated_at" ||
+        k === "updatedAt" ||
+        k === "source" ||
+        k === "billboard_date"
+      )
+        continue;
       const v = data[k];
       if (Array.isArray(v) && v.length > 0) {
         hasItems = true;
@@ -5214,6 +5239,13 @@ function memCacheSet(map, key, data, cap) {
       if (k) map.delete(k);
     }
   }
+}
+function siteHeaders() {
+  return {
+    Accept: "application/json, text/plain, */*",
+    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+    "User-Agent": appUserAgent(),
+  };
 }
 async function getBoardRaw(
   env,
@@ -5432,42 +5464,82 @@ function renderGuduoItems(items) {
     };
   });
 }
+/** 豆瓣热播合并分类（首页 tabs / 弹窗共用） */
+/** 分类条数：只统计源数组长度，不做 map/去重（tab 空态足够） */
+const DOUBAN_SECTION_SOURCE_KEYS = {
+  domestic: ["tv_domestic", "movie_domestic", "movies_domestic"],
+  jpkr: ["tv_japanese", "tv_korean", "movie_japanese", "movie_korean", "movies_japanese", "movies_korean"],
+  western: ["tv_american", "movie_american", "movies_american"],
+  animation: ["tv_animation"],
+  variety: ["show_domestic", "show_foreign"],
+  documentary: ["tv_documentary"],
+};
+function countDoubanSectionRough(data, section) {
+  if (!data) return 0;
+  const keys = DOUBAN_SECTION_SOURCE_KEYS[section];
+  if (!keys) return 0;
+  let n = 0;
+  for (const k of keys) {
+    const v = data[k];
+    if (Array.isArray(v)) n += v.length;
+  }
+  return n;
+}
+const DOUBAN_TAB_SECTIONS = [
+  { label: "国产剧", section: "domestic" },
+  { label: "日韩剧", section: "jpkr" },
+  { label: "欧美剧", section: "western" },
+  { label: "动画", section: "animation" },
+  { label: "综艺", section: "variety" },
+  { label: "纪录片", section: "documentary" },
+];
+const DOUBAN_LABEL_TO_SECTION = Object.fromEntries(
+  DOUBAN_TAB_SECTIONS.map((x) => [x.label, x.section]),
+);
+function resolveDoubanSection(raw) {
+  const s = String(raw || "").trim();
+  if (!s || s === "all") return "domestic";
+  if (DOUBAN_LABEL_TO_SECTION[s]) return DOUBAN_LABEL_TO_SECTION[s];
+  if (DOUBAN_TAB_SECTIONS.some((x) => x.section === s)) return s;
+  return "domestic";
+}
 async function handleDoubanList(request, env, ctx) {
   if (!allowEnrich(request))
     return new Response("too many requests", { status: 429 });
   const url = new URL(request.url);
-  const section = url.searchParams.get("section") || "domestic";
+  const section = resolveDoubanSection(
+    url.searchParams.get("section") || url.searchParams.get("category") || "domestic",
+  );
   const mode = url.searchParams.get("mode") || "grid";
   const filter = url.searchParams.get("filter") || "all";
   const force = url.searchParams.get("force") === "1";
-  const data = await getDoubanRaw(env, ctx, force);
+  let data = await getDoubanRaw(env, ctx, force);
+  if (!data || typeof data !== "object") {
+    data = await fetchBoardDirect(DOUBAN_API);
+  }
   const outHeaders = {
     "Content-Type": CT_HTML,
     "Cache-Control": CC_NO_STORE,
   };
-  if (mode === "home") {
-    const sections = [
-      ["douban-domestic", "domestic"],
-      ["douban-jpkr", "jpkr"],
-      ["douban-western", "western"],
-      ["douban-animation", "animation"],
-      ["douban-variety", "variety"],
-      ["douban-documentary", "documentary"],
-    ];
-    const result = {};
-    for (const [id, sec] of sections) {
-      const items = pickDoubanSection(data, sec, filter);
-      const html = renderDoubanItems(items);
-      result[id] = html
-        ? `<div class="h-scroll">${html}</div>`
-        : "";
+  if (mode === "categories") {
+    const counts = {};
+    const labels = [];
+    for (const tab of DOUBAN_TAB_SECTIONS) {
+      counts[tab.label] = countDoubanSectionRough(data, tab.section);
+      labels.push(tab.label);
     }
-    return new Response(JSON.stringify(result), {
+    return new Response(JSON.stringify({ categories: labels, counts }), {
       headers: { "Content-Type": CT_JSON, "Cache-Control": CC_NO_STORE },
     });
   }
   const items = pickDoubanSection(data, section, filter);
   const html = renderDoubanItems(items);
+  if (!html) {
+    const tab = DOUBAN_TAB_SECTIONS.find((x) => x.section === section);
+    const label = tab ? tab.label : section;
+    const emptyHtml = `<div class="board-empty"><div class="board-empty-t">豆瓣热播「${esc(label)}」暂未更新</div><div class="board-empty-s">这一期该分类还没有可匹配的条目</div></div>`;
+    return listResp(emptyHtml, mode, outHeaders);
+  }
   return listResp(html, mode, outHeaders);
 }
 async function getTheaterRaw(env, ctx, force) {
@@ -5762,7 +5834,10 @@ async function handleGuduoList(request, env, ctx) {
   const mode = url.searchParams.get("mode") || "grid";
   const category = url.searchParams.get("category") || "all";
   const force = url.searchParams.get("force") === "1";
-  const data = await getGuduoRaw(env, ctx, force);
+  let data = await getGuduoRaw(env, ctx, force);
+  if (!data || typeof data !== "object") {
+    data = await fetchBoardDirect(GUDUO_API);
+  }
   const outHeaders = {
     "Content-Type": CT_HTML,
     "Cache-Control": CC_NO_STORE,
@@ -5815,6 +5890,230 @@ async function handleGuduoList(request, env, ctx) {
   if (!html) {
     const label = category && category !== "all" ? `「${category}」` : "";
     const emptyHtml = `<div class="board-empty"><div class="board-empty-t">骨朵${esc(label)}榜今日暂未更新</div><div class="board-empty-s">数据源这一期只推了有内容的榜单，其余分类等它更新后会自动出现</div></div>`;
+    return listResp(emptyHtml, mode, outHeaders);
+  }
+
+  return listResp(html, mode, outHeaders);
+}
+async function getQqTeaserRaw(env, ctx, force) {
+  return getBoardRaw(env, ctx, {
+    key: CK.qqTeaser,
+    url: QQ_TEASER_API,
+    ttl: QQ_TEASER_KV_TTL,
+    force,
+    // qq-teaser 顶层是 channels.tv/movie/...，不是数组；放宽校验，失败再直连兜底
+    validateOnFetch: false,
+    swr: true,
+  });
+}
+/** qq-teaser.json channels key -> 中文分类（与骨朵 tabs 对齐，复用图标） */
+const QQ_TEASER_CHANNEL_MAP = {
+  tv: "剧集",
+  movie: "电影",
+  anime: "动漫",
+  variety: "综艺",
+};
+const QQ_TEASER_CATEGORIES = ["剧集", "电影", "动漫", "综艺"];
+const QQ_TEASER_LABEL_TO_CHANNEL = {
+  剧集: "tv",
+  电影: "movie",
+  动漫: "anime",
+  综艺: "variety",
+  // 兼容英文 / 别名
+  tv: "tv",
+  movie: "movie",
+  anime: "anime",
+  variety: "variety",
+  电视剧: "tv",
+  影片: "movie",
+  动画: "anime",
+};
+function normalizeQqTeaserCategory(raw) {
+  const s = String(raw || "").trim();
+  if (!s || s === "all") return "all";
+  if (QQ_TEASER_LABEL_TO_CHANNEL[s]) {
+    const ch = QQ_TEASER_LABEL_TO_CHANNEL[s];
+    return QQ_TEASER_CHANNEL_MAP[ch] || s;
+  }
+  return s;
+}
+function mapQqTeaserItem(x, categoryLabel) {
+  if (!x) return null;
+  const tmdbId = x.tmdbId || x.id;
+  if (!tmdbId) return null;
+  const isMovie = x.mediaType === "movie" || x.type === "movie";
+  const title = x.displayTitle || x.title || "";
+  return {
+    tmdbId: tmdbId,
+    title,
+    year: String(x.releaseDate || x.year || "").slice(0, 4),
+    poster: x.posterPath
+      ? `https://image.tmdb.org/t/p/w500${x.posterPath}`
+      : x.poster || null,
+    overview: x.teaser || x.description || x.overview || "",
+    rating: Number(x.rating) || 0,
+    teaser: x.teaser || "",
+    episodeText: x.episodeText || "",
+    tags: Array.isArray(x.tags) ? x.tags : [],
+    source: x.source || "",
+    category: categoryLabel || QQ_TEASER_CHANNEL_MAP[x.mediaType] || "",
+    genre:
+      x.genre ||
+      x.genreTitle ||
+      (Array.isArray(x.tags) ? x.tags.slice(0, 2).join(" / ") : ""),
+    kind: isMovie ? "movie" : "tv",
+  };
+}
+function pickQqTeaserSection(data, category) {
+  if (!data || typeof data !== "object") return [];
+  // 兼容：channels.tv 或顶层 tv
+  const channels =
+    data.channels && typeof data.channels === "object"
+      ? data.channels
+      : data;
+  const out = [];
+  const seen = new Set();
+  const MAX = 200;
+  function pushList(list, label) {
+    if (!Array.isArray(list)) return false;
+    for (const x of list) {
+      const item = mapQqTeaserItem(x, label);
+      if (!item || seen.has(String(item.tmdbId))) continue;
+      seen.add(String(item.tmdbId));
+      out.push(item);
+      if (out.length >= MAX) return true;
+    }
+    return false;
+  }
+  const cat = normalizeQqTeaserCategory(category);
+  if (!cat || cat === "all") {
+    for (const label of QQ_TEASER_CATEGORIES) {
+      const ch = QQ_TEASER_LABEL_TO_CHANNEL[label];
+      if (pushList(channels[ch], label)) break;
+    }
+  } else {
+    const ch = QQ_TEASER_LABEL_TO_CHANNEL[cat] || QQ_TEASER_LABEL_TO_CHANNEL[category] || cat;
+    const label = QQ_TEASER_CHANNEL_MAP[ch] || cat;
+    pushList(channels[ch] || channels[cat] || channels[category], label);
+  }
+  return out;
+}
+function renderQqTeaserItems(items) {
+  return renderBoardMediaItems(items, (x, i, isMovie) => {
+    const tag = x.category || (isMovie ? "电影" : "剧集");
+    const line2 =
+      x.teaser ||
+      x.episodeText ||
+      [x.genre].filter(Boolean).join(" · ");
+    return {
+      tag,
+      line1: [x.year, tag].filter(Boolean).join(" · "),
+      line2,
+    };
+  });
+}
+/** 榜单 JSON 直连兜底（绕过可能被污染的 KV miss） */
+async function fetchBoardDirect(url, isOk) {
+  const tryOnce = async (headers) => {
+    const r = await fetchT(url, { headers }, 15000);
+    if (!r || !r.ok) return null;
+    const data = await r.json();
+    if (typeof isOk === "function") return isOk(data) ? data : null;
+    return isUsableBoardPayload(data) ? data : null;
+  };
+  try {
+    let data = await tryOnce(siteHeaders());
+    if (data) return data;
+    return await tryOnce({ Accept: "application/json" });
+  } catch {
+    return null;
+  }
+}
+function isQqTeaserPayload(data) {
+  if (!data || typeof data !== "object") return false;
+  if (data.channels && typeof data.channels === "object") {
+    return Object.keys(data.channels).some((k) => Array.isArray(data.channels[k]) && data.channels[k].length);
+  }
+  return ["tv", "movie", "anime", "variety"].some((k) => Array.isArray(data[k]) && data[k].length);
+}
+async function fetchQqTeaserDirect() {
+  return fetchBoardDirect(QQ_TEASER_API, isQqTeaserPayload);
+}
+async function handleQqTeaserList(request, env, ctx) {
+  if (!allowEnrich(request))
+    return new Response("too many requests", { status: 429 });
+  const url = new URL(request.url);
+  const mode = url.searchParams.get("mode") || "grid";
+  const category = url.searchParams.get("category") || "all";
+  const force = url.searchParams.get("force") === "1";
+  let data = await getQqTeaserRaw(env, ctx, force);
+  // 缓存未命中 / 结构异常时直连 raw 兜底
+  if (!data || !(data.channels || data.tv || data.movie)) {
+    data = await fetchQqTeaserDirect();
+  }
+  const outHeaders = {
+    "Content-Type": CT_HTML,
+    "Cache-Control": CC_NO_STORE,
+  };
+  if (mode === "debug") {
+    const Ad = await authed(request, env, ctx);
+    if (!Ad.ok) return Ad.response;
+    const channels = (data && (data.channels || data)) || {};
+    const summary = {
+      type: typeof data,
+      keys: data && typeof data === "object" ? Object.keys(data) : [],
+      channels: Object.keys(channels).filter((k) => Array.isArray(channels[k])),
+      counts: {},
+      updatedAt: data && (data.updatedAt || data.last_updated),
+      source: data && data.source,
+      sample: null,
+    };
+    for (const k of Object.keys(channels)) {
+      if (Array.isArray(channels[k])) summary.counts[k] = channels[k].length;
+    }
+    const tv = channels.tv;
+    if (Array.isArray(tv) && tv[0]) {
+      summary.sample = {
+        title: tv[0].displayTitle || tv[0].title,
+        tmdbId: tv[0].tmdbId,
+        mediaType: tv[0].mediaType,
+        teaser: tv[0].teaser,
+      };
+    }
+    return new Response(JSON.stringify(summary).slice(0, 8000), {
+      headers: {
+        "Content-Type": CT_JSON,
+        "Cache-Control": CC_NO_STORE,
+      },
+    });
+  }
+  if (mode === "categories") {
+    const channels = (data && (data.channels || data)) || {};
+    const counts = {};
+    for (const label of QQ_TEASER_CATEGORIES) {
+      const ch = QQ_TEASER_LABEL_TO_CHANNEL[label];
+      counts[label] = Array.isArray(channels[ch]) ? channels[ch].length : 0;
+    }
+    return new Response(
+      JSON.stringify({ categories: QQ_TEASER_CATEGORIES.slice(), counts }),
+      {
+        headers: {
+          "Content-Type": CT_JSON,
+          "Cache-Control": CC_NO_STORE,
+        },
+      },
+    );
+  }
+  let items = pickQqTeaserSection(data, category);
+  // 仍为空且未 force：再直连一次，避免 KV miss 缓存空结果
+  if (!items.length && !force) {
+    const fresh = await fetchQqTeaserDirect();
+    if (fresh) items = pickQqTeaserSection(fresh, category);
+  }
+  const html = renderQqTeaserItems(items);
+  if (!html) {
+    const label = category && category !== "all" ? `「${category}」` : "";
+    const emptyHtml = `<div class="board-empty"><div class="board-empty-t">国内看点${esc(label)}暂未更新</div><div class="board-empty-s">爱优腾芒哔看点数据这一期还没有内容，更新后会自动出现</div></div>`;
     return listResp(emptyHtml, mode, outHeaders);
   }
   return listResp(html, mode, outHeaders);
@@ -7519,7 +7818,7 @@ async function __loadLifetimeStats(env, ctx, userKey, headers) {
       }
     }
   } catch {}
-  if (isTraktRateLimited(userKey)) return { __error: "429 cooling" };
+  if (isTraktRateLimited(userKey)) return null; // 限流：不写错误对象，交给 lastGood/SWR
   try {
     const s = await traktFetch(`${TRAKT_API}/users/me/stats`, headers, {
       retries: 1,
@@ -7629,7 +7928,7 @@ async function fetchHistoryRange(headers, start, end, userKey) {
   for (let page = 1; page <= 3; page++) {
     if (page > 1) await sleep(80);
     if (isTraktRateLimited(userKey)) {
-      return out.length ? out : { __error: "rate limited" };
+      return out.length ? out : null; // 已有部分页则返回，否则 null 走缓存
     }
     const qs = `extended=full&page=${page}&limit=${limit}&start_at=${encodeURIComponent(start)}&end_at=${encodeURIComponent(end)}`;
     const data = await traktFetch(
@@ -8087,9 +8386,9 @@ async function getDroppedShowIds(headers, env, ctx, userKey) {
     ctx,
     key,
     async () => {
-      if (isTraktRateLimited(userKey)) return { __error: "rate limited" };
+      if (isTraktRateLimited(userKey)) return null; // 限流：走缓存
       if (traktBudgetCheck(userKey) > 0) {
-        return { __error: "budget exceeded", __cooling: 3 };
+        return null; // 预算不足：用旧缓存，勿写入错误对象
       }
       traktBudgetTake(userKey);
       const ids = new Set();
@@ -8098,7 +8397,7 @@ async function getDroppedShowIds(headers, env, ctx, userKey) {
         for (const mediaType of ["show", "movie"]) {
         for (let page = 1; page <= 2; page++) {
           if (page > 1) await sleep(50);
-          if (isTraktRateLimited(userKey)) return { __error: "rate limited" };
+          if (isTraktRateLimited(userKey)) return null; // 限流：走缓存
           const r = await fetchT(
             `${TRAKT_API}/users/hidden/dropped?type=${mediaType}&page=${page}&limit=100`,
             { headers },
@@ -8408,7 +8707,7 @@ async function getWatchedShowsFull(headers, env, ctx, userKey, force = false) {
     ctx,
     CK.watchedShows(userKey || "anon"),
     async () => {
-      if (isTraktRateLimited(userKey)) return { __error: "429 cooling" };
+      if (isTraktRateLimited(userKey)) return null; // 限流：不写错误对象，交给 lastGood/SWR
       try {
         let r = null;
         let url = `${TRAKT_API}/sync/watched/shows?extended=full`;
@@ -8492,7 +8791,7 @@ async function getWatchedMovieIds(headers, env, ctx, userKey, force = false) {
     ctx,
     CK.watchedMovies(userKey),
     async () => {
-      if (isTraktRateLimited(userKey)) return { __error: "429 cooling" };
+      if (isTraktRateLimited(userKey)) return null; // 限流：不写错误对象，交给 lastGood/SWR
       try {
         const res = await fetchT(
           `${TRAKT_API}/sync/watched/movies`,
@@ -8535,7 +8834,7 @@ async function getWatchedEpisodeIds(headers, env, ctx, userKey, force = false) {
     ctx,
     CK.watchedEpisodes(userKey || "anon"),
     async () => {
-      if (isTraktRateLimited(userKey)) return { __error: "429 cooling" };
+      if (isTraktRateLimited(userKey)) return null; // 限流：不写错误对象，交给 lastGood/SWR
       try {
         const epRes = await fetchT(
           `${TRAKT_API}/sync/watched/episodes`,
@@ -9016,7 +9315,7 @@ async function getCalendarCached(
       try {
         if (isTraktRateLimited(userKey)) {
           dbg.rateLimited = true;
-          return { __error: "rate limited" };
+          return null; // 限流：走 lastGood/SWR
         }
         const r = await fetchT(
           `${TRAKT_API}/calendars/my/shows/${startDate}/21?extended=full&images=poster`,
@@ -9329,10 +9628,8 @@ async function handleHomeData(request, env, ctx) {
           if (isTraktRateLimited(userKey)) {
             dbg.rateLimited = true;
             dbg.cooling = traktRateLimitedRemaining(userKey);
-            return {
-              __error: "429 rate limited",
-              __cooling: traktRateLimitedRemaining(userKey),
-            };
+            // 返回 null：不要把限流错误写成「有效数据」，让 cachedJSON 走 lastGood/SWR
+            return null;
           }
           const nitroDown = __nitroDownUntil > Date.now();
           const upNextP =
@@ -9411,10 +9708,16 @@ async function handleHomeData(request, env, ctx) {
         }),
       ).catch(() => null);
       try {
+        // 限流/错误对象没有 paused/upNext，当作未取到，后面用 KV lastGood 兜底
+        const pbUsable =
+          rawPb &&
+          typeof rawPb === "object" &&
+          !rawPb.__error &&
+          (Array.isArray(rawPb.paused) || Array.isArray(rawPb.upNext));
         const rawPaused =
-          rawPb && Array.isArray(rawPb.paused) ? rawPb.paused : [];
+          pbUsable && Array.isArray(rawPb.paused) ? rawPb.paused : [];
         const rawUpNext =
-          rawPb && Array.isArray(rawPb.upNext) ? rawPb.upNext : [];
+          pbUsable && Array.isArray(rawPb.upNext) ? rawPb.upNext : [];
         const userState2 = (await userStateP) || {
           droppedIds: [],
           watched: { ids: [], showLastAt: {} },
@@ -9554,17 +9857,14 @@ async function handleHomeData(request, env, ctx) {
           if (isTraktRateLimited(userKey)) {
             dbg.rateLimited = true;
             dbg.cooling = traktRateLimitedRemaining(userKey);
-            return {
-              __error: "429 rate limited",
-              __cooling: traktRateLimitedRemaining(userKey),
-            };
+            return null; // 限流：不缓存错误，走 lastGood/SWR
           }
           const r = await fetchJson(
             `${TRAKT_API}/users/me/history?limit=${PAGE_SIZE}&page=1&extended=full&images=poster`,
           );
           if (r && r.__error) {
             dbg.error = r.__error;
-            return r;
+            return null; // 错误不当作有效历史数据写入 KV
           }
           if (Array.isArray(r)) {
             dbg.items = r.length;
@@ -9647,12 +9947,22 @@ async function handleHomeData(request, env, ctx) {
   const gapMs = 0;
   await runLimited(taskFns, concurrency, gapMs);
   const actSig = await actSigP.catch(() => null);
-  if (wantPlayback && playback == null && userKey && env && env.TMDB_CACHE && !kvIsDown()) {
+  // 限流或 live 结果为空时，优先用 KV / lastGood 里的继续观看
+  if (
+    wantPlayback &&
+    userKey &&
+    env &&
+    env.TMDB_CACHE &&
+    !kvIsDown() &&
+    (playback == null ||
+      (isTraktRateLimited(userKey) &&
+        (!Array.isArray(playback) || !playback.length)))
+  ) {
     try {
-      for (const rk of [CK.playback(userKey), CK.lastGood.playback(userKey)]) {
+      for (const rk of [CK.lastGood.playback(userKey), CK.playback(userKey)]) {
         const raw = await env.TMDB_CACHE.get(rk, kvReadOpts(rk, env));
         const v = raw && raw.data !== undefined ? raw.data : raw;
-        if (!v || v.miss) continue;
+        if (!v || v.miss || v.__error) continue;
         const restored = mergeContinueLists(
           Array.isArray(v.paused) ? v.paused : [],
           Array.isArray(v.upNext) ? v.upNext : [],
@@ -9661,6 +9971,10 @@ async function handleHomeData(request, env, ctx) {
         if (restored && restored.length) {
           playback = restored;
           playbackSrc.fromCache = true;
+          if (playbackSrc.debug) {
+            playbackSrc.debug.kvFallback = true;
+            playbackSrc.debug.kvKey = rk;
+          }
           break;
         }
       }
@@ -9713,15 +10027,20 @@ async function handleHomeData(request, env, ctx) {
           ctx.waitUntil(enrichP.catch(() => {}));
       }
     } catch {}
-    const pbEmptyHint = isTraktRateLimited(userKey)
+    const rateLimitedNow = isTraktRateLimited(userKey);
+    const pbEmptyHint = rateLimitedNow
       ? "Trakt 限流中，稍后会自动同步"
       : "";
-    const pbEmptyTitle = playback == null ? "继续观看加载失败" : "暂无继续观看";
+    // 有缓存时不会走到 empty；无缓存才提示限流
+    const pbEmptyTitle =
+      playback == null && !rateLimitedNow
+        ? "继续观看加载失败"
+        : "暂无继续观看";
     const pbEmptySub = pbEmptyHint
       ? pbEmptyHint
-      : (playback == null
-          ? "稍后重试，或检查网络"
-          : "开始观看后，进度会显示在这里");
+      : playback == null
+        ? "稍后重试，或检查网络"
+        : "开始观看后，进度会显示在这里";
     result.playbackHScrollHtml =
       pbHtml ||
       '<div class="cw-empty">' +
@@ -10120,7 +10439,7 @@ async function refreshWatchDataForUser(env, ctx, rec) {
       ctx,
       CK.playback(userKey),
       async () => {
-        if (isTraktRateLimited(userKey)) return { __error: "429 rate limited" };
+        if (isTraktRateLimited(userKey)) return null; // 限流：走 lastGood/SWR
         const upNextP = Promise.race([
           fetchJson(
             `${TRAKT_API}/sync/progress/up_next?extended=full&images=poster,screenshot,fanart&limit=30`,
@@ -10314,7 +10633,7 @@ function renderHomeSkeleton(initialDetail, profileHint) {
       : `<span class="hero-avatar-ph"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="8.6" r="3.5"/><path d="M4.8 20c1.1-4.1 3.9-6.1 7.2-6.1s6.1 2 7.2 6.1"/></svg></span>`;
   const section = (id, title, extraHtml) =>
     `<div class="home-section"><div class="home-section-head"><h2 class="home-section-title">${title}</h2><button class="home-more-btn" type="button" onclick="openListModal('${id}')"><span>查看更多</span><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></button></div>${extraHtml || ""}<div class="h-scroll-wrap"><div class="h-scroll" id="${id}-hscroll"><div class="pane-loading has-sk" style="padding:10px 0">${skeletonHtml(4, false)}</div></div></div></div>`;
-  return `<div class="container"><div class="top-sticky"><header class="hero"><div class="hero-left"><span class="hero-avatar" id="hero-avatar" aria-hidden="true">${heroAvatarHtml}</span><div class="hero-text"><p class="updated-at" id="updated-at" title="最近一次有数据变化的更新"></p></div></div><div class="hero-actions"><button class="btn-action" id="btn-refresh" onclick="forceRefresh()" title="刷新观看数据（豆瓣/热榜/平台等按日缓存，到期自动更新）"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-3-6.7"/><path d="M21 3v6h-6"/></svg><span>刷新</span></button><button class="btn-action" id="btn-autosync" onclick="toggleAutoSync()" title="服务器自动更新观看记录（默认关闭，开启后每小时自动更新）" aria-label="自动更新：关闭" aria-pressed="false"><span class="theme-icon" id="autosync-icon"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></span><span id="autosync-label">自动</span></button><button class="btn-action" id="btn-theme" onclick="cycleTheme()" title="主题：深色" aria-label="切换主题：深色"><span class="theme-icon" id="theme-icon"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></span><span>主题</span></button><button class="btn-action" id="btn-logout" onclick="logout()" title="退出登录"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="M16 17l5-5-5-5"/><path d="M21 12H9"/></svg><span>退出</span></button></div></header></div><section id="playback" class="pane active">${section("playback", "继续观看")}<div class="home-section platform-section"><div class="home-section-head"><h2 class="home-section-title">流媒体平台</h2></div>${renderPlatformRows()}<div class="home-section theater-platform-section"><div class="home-section-head"><h2 class="home-section-title">平台剧场</h2></div>${renderTheaterPlatformRows()}</div>${section("guduo", "骨朵热榜", '<div class="theater-home-tabs" id="guduo-home-tabs" style="display:none"></div>')}${section("douban-domestic", "豆瓣热播国产剧")}${section("douban-jpkr", "豆瓣热播日韩剧")}${section("douban-western", "豆瓣热播欧美剧")}${section("douban-animation", "豆瓣热播动画")}${section("douban-variety", "豆瓣热播综艺")}${section("douban-documentary", "豆瓣热播纪录片")}<div class="home-section upcoming-section"><div class="home-section-head"><h2 class="home-section-title">即将上映</h2><button class="home-more-btn" type="button" onclick="openListModal('upcoming')"><span>查看更多</span><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></button></div><div class="upcoming-timeline" id="upcoming-timeline"><div class="pane-loading has-sk" style="padding:14px 0">${skeletonHtml(4, false)}</div></div></div></section><section id="progress" class="pane"><div class="progress-wrap"><div class="progress-head"><div class="progress-head-text"><span class="progress-title">进度</span><span class="progress-subtitle" id="progress-cur-label">进行中</span></div><div class="douban-filter-tabs progress-tabs" id="progress-tabs"><button class="douban-filter-tab active" type="button" data-pstatus="ongoing" title="进行中" aria-label="进行中"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3h12M6 21h12M8 3c0 4.5 4 5 4 9s-4 4.5-4 9M16 3c0 4.5-4 5-4 9s4 4.5 4 9"/></svg></button><button class="douban-filter-tab" type="button" data-pstatus="completed" title="已完成" aria-label="已完成"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6L9 17l-5-5"/></svg></button><button class="douban-filter-tab" type="button" data-pstatus="ended" title="已完结" aria-label="已完结"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 21V4M5 4h11l-2 4 2 4H5"/></svg></button><button class="douban-filter-tab" type="button" data-pstatus="dropped" title="已弃看" aria-label="已弃看"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8 12h8"/></svg></button></div></div><div id="progress-grid" class="grid"><div class="pane-loading has-sk" style="padding:18px 0">${skeletonHtml(6, true)}<div class="loading-note">正在加载进度</div></div></div><div id="progress-more-wrap" class="load-more-wrap" style="display:none"><button type="button" class="load-more" id="progress-more">加载更多</button></div></div></section><section id="watchlist" class="pane"><div class="pane-loading has-sk" style="padding:18px 0">${skeletonHtml(6, true)}<div class="loading-note">正在加载待看</div></div></section><section id="calendar" class="pane"><div class="pane-loading has-sk" style="padding:18px 0">${skeletonHtml(6, true)}<div class="loading-note">正在加载日历</div></div></section><section id="history" class="pane"><div class="grid"></div><div id="history-more"></div></section><section id="search" class="pane"><div class="search-bar"><input id="search-input" class="search-input" type="search" placeholder="搜索电影 / 剧集" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></div><div id="search-results" class="grid"></div></section><section id="me" class="pane"><div class="me-hub">
+  return `<div class="container"><div class="top-sticky"><header class="hero"><div class="hero-left"><span class="hero-avatar" id="hero-avatar" aria-hidden="true">${heroAvatarHtml}</span><div class="hero-text"><p class="updated-at" id="updated-at" title="最近一次有数据变化的更新"></p></div></div><div class="hero-actions"><button class="btn-action" id="btn-refresh" onclick="forceRefresh()" title="刷新观看数据（豆瓣/热榜/平台等按日缓存，到期自动更新）"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-3-6.7"/><path d="M21 3v6h-6"/></svg><span>刷新</span></button><button class="btn-action" id="btn-autosync" onclick="toggleAutoSync()" title="服务器自动更新观看记录（默认关闭，开启后每小时自动更新）" aria-label="自动更新：关闭" aria-pressed="false"><span class="theme-icon" id="autosync-icon"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></span><span id="autosync-label">自动</span></button><button class="btn-action" id="btn-theme" onclick="cycleTheme()" title="主题：深色" aria-label="切换主题：深色"><span class="theme-icon" id="theme-icon"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></span><span>主题</span></button><button class="btn-action" id="btn-logout" onclick="logout()" title="退出登录"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="M16 17l5-5-5-5"/><path d="M21 12H9"/></svg><span>退出</span></button></div></header></div><section id="playback" class="pane active">${section("playback", "继续观看")}<div class="home-section platform-section"><div class="home-section-head"><h2 class="home-section-title">流媒体平台</h2></div>${renderPlatformRows()}<div class="home-section theater-platform-section"><div class="home-section-head"><h2 class="home-section-title">平台剧场</h2></div>${renderTheaterPlatformRows()}</div>${section("qq-teaser", "国内看点", '<div class="theater-home-tabs" id="qq-teaser-home-tabs" style="display:none"></div>')}${section("guduo", "骨朵热榜", '<div class="theater-home-tabs" id="guduo-home-tabs" style="display:none"></div>')}${section("douban", "豆瓣热播", '<div class="theater-home-tabs" id="douban-home-tabs" style="display:none"></div>')}<div class="home-section upcoming-section"><div class="home-section-head"><h2 class="home-section-title">即将上映</h2><button class="home-more-btn" type="button" onclick="openListModal('upcoming')"><span>查看更多</span><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></button></div><div class="upcoming-timeline" id="upcoming-timeline"><div class="pane-loading has-sk" style="padding:14px 0">${skeletonHtml(4, false)}</div></div></div></section><section id="progress" class="pane"><div class="progress-wrap"><div class="progress-head"><div class="progress-head-text"><span class="progress-title">进度</span><span class="progress-subtitle" id="progress-cur-label">进行中</span></div><div class="douban-filter-tabs progress-tabs" id="progress-tabs"><button class="douban-filter-tab active" type="button" data-pstatus="ongoing" title="进行中" aria-label="进行中"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3h12M6 21h12M8 3c0 4.5 4 5 4 9s-4 4.5-4 9M16 3c0 4.5-4 5-4 9s4 4.5 4 9"/></svg></button><button class="douban-filter-tab" type="button" data-pstatus="completed" title="已完成" aria-label="已完成"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6L9 17l-5-5"/></svg></button><button class="douban-filter-tab" type="button" data-pstatus="ended" title="已完结" aria-label="已完结"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 21V4M5 4h11l-2 4 2 4H5"/></svg></button><button class="douban-filter-tab" type="button" data-pstatus="dropped" title="已弃看" aria-label="已弃看"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8 12h8"/></svg></button></div></div><div id="progress-grid" class="grid"><div class="pane-loading has-sk" style="padding:18px 0">${skeletonHtml(6, true)}<div class="loading-note">正在加载进度</div></div></div><div id="progress-more-wrap" class="load-more-wrap" style="display:none"><button type="button" class="load-more" id="progress-more">加载更多</button></div></div></section><section id="watchlist" class="pane"><div class="pane-loading has-sk" style="padding:18px 0">${skeletonHtml(6, true)}<div class="loading-note">正在加载待看</div></div></section><section id="calendar" class="pane"><div class="pane-loading has-sk" style="padding:18px 0">${skeletonHtml(6, true)}<div class="loading-note">正在加载日历</div></div></section><section id="history" class="pane"><div class="grid"></div><div id="history-more"></div></section><section id="search" class="pane"><div class="search-bar"><input id="search-input" class="search-input" type="search" placeholder="搜索电影 / 剧集" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></div><div id="search-results" class="grid"></div></section><section id="me" class="pane"><div class="me-hub">
   <div class="me-stat-card">
     <div class="me-stats">
       <div class="me-stat-col">
@@ -10355,6 +10674,10 @@ function renderHomeSkeleton(initialDetail, profileHint) {
       </button>
       <button type="button" class="player-opt" data-player="libra" role="radio" aria-checked="false">
         <span class="player-opt-name">Libra</span>
+        <span class="player-opt-check" aria-hidden="true"></span>
+      </button>
+      <button type="button" class="player-opt" data-player="eplayerx" role="radio" aria-checked="false">
+        <span class="player-opt-name">EplayerX</span>
         <span class="player-opt-check" aria-hidden="true"></span>
       </button>
     </div>
@@ -11511,7 +11834,7 @@ async function handleApiDetail(request, env, ctx) {
             ctx,
             CK.playbackList(userKey),
             async () => {
-              if (isTraktRateLimited(userKey)) return { __error: "429 cooling" };
+              if (isTraktRateLimited(userKey)) return null; // 限流：不写错误对象，交给 lastGood/SWR
               const r = await traktGet(
                 `${TRAKT_API}/sync/playback/episodes?limit=100`,
                 headers,
@@ -15171,12 +15494,12 @@ window.cycleTheme=function(){var cur=__getTheme();var next=__THEME_CYCLE[(__THEM
 function __getPlayerPref(){
   try{
     var v=localStorage.getItem('mt:player');
-    if(v==='libra'||v==='infuse')return v;
+    if(v==='libra'||v==='infuse'||v==='eplayerx')return v;
   }catch(e){}
   return 'infuse';
 }
 function __setPlayerPref(p){
-  if(p!=='libra'&&p!=='infuse')return;
+  if(p!=='libra'&&p!=='infuse'&&p!=='eplayerx')return;
   try{localStorage.setItem('mt:player',p);}catch(e){}
   try{document.cookie='mt_player='+p+';path=/;max-age=31536000;SameSite=Lax';}catch(e){}
 }
@@ -15193,9 +15516,14 @@ function __paintPlayerPref(){
     }
   }catch(e){}
 }
-function __infuseToLibra(href){
+function __playerDisplayName(p){
+  if(p==='libra')return 'Libra';
+  if(p==='eplayerx')return 'EplayerX';
+  return 'Infuse';
+}
+function __infuseToPlayer(href,pref){
   try{
-    if(!href)return null;
+    if(!href||!pref||pref==='infuse')return null;
     href=String(href);
     if(href.indexOf('infuse://')!==0)return null;
     var rest=href.slice(9);
@@ -15213,12 +15541,17 @@ function __infuseToLibra(href){
       if(parts.length>=3)episode=parseInt(parts[2],10);
     }else return null;
     if(!(tid>0))return null;
-    var url='https://link.libraplayer.net/detail?type='+type+'&tmdb='+tid;
-    if(type==='tv'&&season!=null&&season>=0){
-      url+='&season='+season;
-      if(episode!=null&&episode>0)url+='&episode='+episode;
+    if(pref==='libra'){
+      var url='https://link.libraplayer.net/detail?type='+type+'&tmdb='+tid;
+      if(type==='tv'&&season!=null&&season>=0){
+        url+='&season='+season;
+        if(episode!=null&&episode>0)url+='&episode='+episode;
+      }
+      return url;
     }
-    return url;
+    if(pref==='eplayerx'){
+      return 'eplayerx://tmdb-info/detail?id='+tid+'&type='+type;
+    }
   }catch(e){}
   return null;
 }
@@ -15238,11 +15571,11 @@ function __applyPlayHrefs(root){
       var infuse=a.getAttribute('data-infuse-href')||'';
       if(!infuse&&cur.indexOf('infuse://')===0)infuse=cur;
       if(!infuse)continue;
-      if(pref==='libra'){
-        var lib=__infuseToLibra(infuse);
-        if(lib)a.setAttribute('href',lib);
-      }else{
+      if(pref==='infuse'){
         a.setAttribute('href',infuse);
+      }else{
+        var alt=__infuseToPlayer(infuse,pref);
+        if(alt)a.setAttribute('href',alt);
       }
     }
   }catch(e){}
@@ -15265,7 +15598,6 @@ function __watchPlayLinks(){
     window.__playLinkObs=obs;
   }catch(e){}
 }
-// Capture-phase intercept: runs BEFORE inline onclick stopPropagation
 document.addEventListener('click',function(e){
   try{
     var t=e.target;
@@ -15273,25 +15605,30 @@ document.addEventListener('click',function(e){
     var prefBtn=t.closest('#player-pref .player-opt');
     if(prefBtn){
       var p=prefBtn.getAttribute('data-player');
-      if(p==='infuse'||p==='libra'){
+      if(p==='infuse'||p==='libra'||p==='eplayerx'){
         __setPlayerPref(p);
         __paintPlayerPref();
         __applyPlayHrefs(document);
-        if(window.__toast)__toast('已切换播放器：'+(p==='libra'?'Libra':'Infuse'),{type:'info',duration:1600});
+        if(window.__toast)__toast('已切换播放器：'+__playerDisplayName(p),{type:'info',duration:1600});
       }
       return;
     }
-    if(__getPlayerPref()!=='libra')return;
+    var pref=__getPlayerPref();
+    if(pref==='infuse')return;
     var a=t.closest('a.poster-play, a.d-act-play');
     if(!a)return;
     var raw=a.getAttribute('data-infuse-href')||a.getAttribute('href')||'';
-    var lib=__infuseToLibra(raw);
-    if(!lib && raw.indexOf('link.libraplayer.net')>=0)return; // already libra
-    if(!lib)return;
+    var alt=__infuseToPlayer(raw,pref);
+    if(!alt){
+      // already converted href
+      if(pref==='libra'&&raw.indexOf('link.libraplayer.net')>=0)return;
+      if(pref==='eplayerx'&&raw.indexOf('eplayerx://')===0)return;
+      return;
+    }
     e.preventDefault();
     e.stopPropagation();
     if(e.stopImmediatePropagation)e.stopImmediatePropagation();
-    location.href=lib;
+    location.href=alt;
   }catch(err){}
 },true);
 (function(){
@@ -16540,13 +16877,9 @@ var __listModalSections={
   playback:{title:'继续观看',kind:'playback'},
   upcoming:{title:'即将上映',kind:'simpleGrid',listApi:function(){return '/api/upcoming?mode=grid';},gridId:'upcoming-modal-grid'},
   guduo:{title:'骨朵热榜',kind:'tabsGrid',tabsApi:'/api/guduo-list?mode=categories',tabsKey:'categories',tabsParam:'category',noAll:true,defaultCat:'剧集',listApi:function(cat){return '/api/guduo-list?mode=grid&category='+encodeURIComponent(cat||'剧集');},gridId:'guduo-grid',tabsId:'guduo-filter-tabs'},
+  'qq-teaser':{title:'国内看点',kind:'tabsGrid',tabsApi:'/api/qq-teaser-list?mode=categories',tabsKey:'categories',tabsParam:'category',noAll:true,defaultCat:'剧集',listApi:function(cat){return '/api/qq-teaser-list?mode=grid&category='+encodeURIComponent(cat||'剧集');},gridId:'qq-teaser-grid',tabsId:'qq-teaser-filter-tabs'},
   theater:{title:'平台剧场',kind:'simpleGrid',listApi:function(){return '/api/theater-list?platform=all&mode=grid';},gridId:'theater-grid'},
-  'douban-domestic':{title:'豆瓣热播国产剧',kind:'simpleGrid',listApi:function(){return '/api/douban-list?section=domestic&mode=grid';},gridId:'douban-modal-grid'},
-  'douban-jpkr':{title:'豆瓣热播日韩剧',kind:'simpleGrid',listApi:function(){return '/api/douban-list?section=jpkr&mode=grid';},gridId:'douban-modal-grid'},
-  'douban-western':{title:'豆瓣热播欧美剧',kind:'simpleGrid',listApi:function(){return '/api/douban-list?section=western&mode=grid';},gridId:'douban-modal-grid'},
-  'douban-animation':{title:'豆瓣热播动画',kind:'simpleGrid',listApi:function(){return '/api/douban-list?section=animation&mode=grid';},gridId:'douban-modal-grid'},
-  'douban-documentary':{title:'豆瓣热播纪录片',kind:'simpleGrid',listApi:function(){return '/api/douban-list?section=documentary&mode=grid';},gridId:'douban-modal-grid'},
-  'douban-variety':{title:'豆瓣热播综艺',kind:'simpleGrid',listApi:function(){return '/api/douban-list?section=variety&mode=grid';},gridId:'douban-modal-grid'}
+  douban:{title:'豆瓣热播',kind:'tabsGrid',tabsApi:'/api/douban-list?mode=categories',tabsKey:'categories',tabsParam:'category',noAll:true,defaultCat:'国产剧',listApi:function(cat){return '/api/douban-list?mode=grid&category='+encodeURIComponent(cat||'国产剧');},gridId:'douban-grid',tabsId:'douban-filter-tabs'}
 };
 function __openSimpleGridModal(body,cfg){
   var gid=cfg.gridId||'list-modal-grid';
@@ -17011,15 +17344,18 @@ async function loadUpcoming(force){
   }catch(e){box.innerHTML='<div class="h-scroll-empty"><p>加载失败，请稍后重试</p></div>';}
 }
 window.__loadUpcoming=loadUpcoming;
-async function loadGuduoHScroll(category,force){category=category||'剧集';return __loadHScroll('guduo-hscroll','/api/guduo-list?mode=hscroll&category='+encodeURIComponent(category)+(force?'&force=1':''));}window.__catTabIco=function(name){
-  var ICO={
+window.__catTabIco=function(name){
+  var BASE={
 '剧集':'<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M8 21h8M12 19v2"/></svg>',
 '电影':'<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M7 6V4M17 6V4M2 12h20"/></svg>',
 '动漫':'<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><path d="M9 9h.01M15 9h.01"/></svg>',
 '综艺':'<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l2.2 4.5 5 .7-3.6 3.5.9 5.1L12 14.8 7.5 16.8l.9-5.1L4.8 8.2l5-.7L12 3z"/></svg>',
-'全部':'<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8 12h8M12 8v8"/></svg>'
+'全部':'<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8 12h8M12 8v8"/></svg>',
+'纪录片':'<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v4l2 2"/></svg>'
   };
-  return ICO[name]||'<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8"/></svg>';
+  var ALIAS={'国产剧':'剧集','日韩剧':'剧集','欧美剧':'剧集','动画':'动漫','电视剧':'剧集'};
+  var key=ALIAS[name]||name;
+  return BASE[key]||'<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8"/></svg>';
 };
 window.__catTabBtnHtml=function(label,opts){
   opts=opts||{};
@@ -17030,38 +17366,89 @@ window.__catTabBtnHtml=function(label,opts){
   if(opts.title)attrs+=' title="'+__esc(String(opts.title))+'"';
   return '<button'+attrs+'><span class="tft-ico">'+window.__catTabIco(label)+'</span><span class="tft-txt">'+__esc(label)+'</span></button>';
 };
-async function loadGuduoHomeTabs(){var tabsBox=document.getElementById('guduo-home-tabs');if(!tabsBox||tabsBox.dataset.loaded==='1')return;try{var r=await fetch('/api/guduo-list?mode=categories');var d=r.ok?await r.json():{categories:[]};var cats=(d&&d.categories)||[];var cnts=(d&&d.counts)||{};cats=cats.length?cats:['剧集','电影','动漫','综艺'];var first=-1;for(var k=0;k<cats.length;k++){if(!(typeof cnts[cats[k]]==='number'&&cnts[cats[k]]<=0)){first=k;break;}}if(first<0)first=0;var html='';for(var i=0;i<cats.length;i++){var p=cats[i];var emp=(typeof cnts[p]==='number'&&cnts[p]<=0);html+=window.__catTabBtnHtml(p,{active:i===first,empty:emp,dataCategory:p,title:emp?'今日暂无数据':''});}tabsBox.innerHTML=html;tabsBox.style.display='';tabsBox.dataset.loaded='1';tabsBox.addEventListener('click',function(e){var btn=e.target.closest('.theater-filter-tab');if(!btn)return;tabsBox.querySelectorAll('.theater-filter-tab').forEach(function(b){b.classList.remove('active');});btn.classList.add('active');loadGuduoHScroll(btn.getAttribute('data-category')||'剧集');});}catch(e){}}
+window.__makeBoardLoader=function(cfg){
+  var tabsId=cfg.tabsId,hscrollId=cfg.hscrollId,listApi=cfg.listApi;
+  var defaultCat=cfg.defaultCat||'剧集';
+  var fallbackCats=cfg.fallbackCats||[defaultCat];
+  var param=cfg.param||'category';
+  async function loadHScroll(cat,force){
+    cat=cat||defaultCat;
+    return __loadHScroll(hscrollId,listApi+'?mode=hscroll&'+param+'='+encodeURIComponent(cat)+(force?'&force=1':''));
+  }
+  async function loadTabs(){
+    var tabsBox=document.getElementById(tabsId);
+    if(!tabsBox||tabsBox.dataset.loaded==='1')return;
+    try{
+      var r=await fetch(listApi+'?mode=categories');
+      var d=r.ok?await r.json():{categories:[]};
+      var cats=(d&&d.categories)||[];
+      var cnts=(d&&d.counts)||{};
+      cats=cats.length?cats:fallbackCats.slice();
+      var first=-1;
+      for(var k=0;k<cats.length;k++){
+        if(!(typeof cnts[cats[k]]==='number'&&cnts[cats[k]]<=0)){first=k;break;}
+      }
+      if(first<0)first=0;
+      var html='';
+      for(var i=0;i<cats.length;i++){
+        var p=cats[i];
+        var emp=(typeof cnts[p]==='number'&&cnts[p]<=0);
+        html+=window.__catTabBtnHtml(p,{active:i===first,empty:emp,dataCategory:p,title:emp?'今日暂无数据':''});
+      }
+      tabsBox.innerHTML=html;
+      tabsBox.style.display='';
+      tabsBox.dataset.loaded='1';
+      tabsBox.addEventListener('click',function(e){
+        var btn=e.target.closest('.theater-filter-tab');
+        if(!btn)return;
+        tabsBox.querySelectorAll('.theater-filter-tab').forEach(function(b){b.classList.remove('active');});
+        btn.classList.add('active');
+        loadHScroll(btn.getAttribute('data-category')||defaultCat);
+      });
+    }catch(e){}
+  }
+  function bundle(force){
+    return function(){
+      if(force){
+        var t=document.getElementById(tabsId);
+        if(t)t.dataset.loaded='0';
+      }
+      return Promise.resolve(loadTabs()).then(function(){
+        var tab=document.querySelector('#'+tabsId+' .theater-filter-tab.active');
+        var cat=tab?tab.getAttribute('data-category')||defaultCat:defaultCat;
+        return loadHScroll(cat,!!force);
+      });
+    };
+  }
+  return {loadHScroll:loadHScroll,loadTabs:loadTabs,bundle:bundle};
+};
+window.__boardGuduo=window.__makeBoardLoader({
+  tabsId:'guduo-home-tabs',hscrollId:'guduo-hscroll',listApi:'/api/guduo-list',
+  defaultCat:'剧集',fallbackCats:['剧集','电影','动漫','综艺'],param:'category'
+});
+window.__boardQqTeaser=window.__makeBoardLoader({
+  tabsId:'qq-teaser-home-tabs',hscrollId:'qq-teaser-hscroll',listApi:'/api/qq-teaser-list',
+  defaultCat:'剧集',fallbackCats:['剧集','电影','动漫','综艺'],param:'category'
+});
+window.__boardDouban=window.__makeBoardLoader({
+  tabsId:'douban-home-tabs',hscrollId:'douban-hscroll',listApi:'/api/douban-list',
+  defaultCat:'国产剧',fallbackCats:['国产剧','日韩剧','欧美剧','动画','综艺','纪录片'],param:'category'
+});
+async function loadGuduoHScroll(c,f){return window.__boardGuduo.loadHScroll(c,f);}
+async function loadQqTeaserHScroll(c,f){return window.__boardQqTeaser.loadHScroll(c,f);}
+async function loadDoubanHScroll(c,f){return window.__boardDouban.loadHScroll(c,f);}
+async function loadGuduoHomeTabs(){return window.__boardGuduo.loadTabs();}
+async function loadQqTeaserHomeTabs(){return window.__boardQqTeaser.loadTabs();}
+async function loadDoubanHomeTabs(){return window.__boardDouban.loadTabs();}
 
 (function(){
-  var sections=[['douban-domestic','domestic'],['douban-jpkr','jpkr'],['douban-western','western'],['douban-animation','animation'],['douban-variety','variety'],['douban-documentary','documentary']];
   var __boardQ=[];
   var __boardActive=0;
   var BOARD_MAX_ACTIVE=3;
   var BOARD_GAP_MS=60;
-  var __doubanHomeLoaded=false;
-  async function loadDoubanHome(force){
-    if(!force && __doubanHomeLoaded)return;
-    try{
-      var r=await fetch('/api/douban-list?mode=home'+(force?'&force=1':''));
-      if(!r.ok)throw new Error('bad');
-      var map=await r.json();
-      for(var i=0;i<sections.length;i++){
-        var id=sections[i][0];
-        var el=document.getElementById(id+'-hscroll');
-        if(!el)continue;
-        var html=map[id]||'';
-        if(!html){el.innerHTML='<div class="h-scroll-empty"><p>暂无内容</p></div>';continue;}
-        el.outerHTML=html.replace('class="h-scroll"','class="h-scroll" id="'+id+'-hscroll"');
-      }
-      __doubanHomeLoaded=true;
-      if(window.__scheduleEnrich)window.__scheduleEnrich();
-    }catch(e){
-      for(var j=0;j<sections.length;j++){
-        var el2=document.getElementById(sections[j][0]+'-hscroll');
-        if(el2)el2.innerHTML='<div class="h-scroll-empty"><p>加载失败，请稍后重试</p></div>';
-      }
-    }
-  }
+  function loadDoubanBundle(force){return window.__boardDouban.bundle(force);}
+  function loadGuduoBundle(force){return window.__boardGuduo.bundle(force);}
+  function loadQqTeaserBundle(force){return window.__boardQqTeaser.bundle(force);}
   function __runBoardQ(){
     while(__boardActive<BOARD_MAX_ACTIVE && __boardQ.length){
       var job=__boardQ.shift();
@@ -17077,9 +17464,7 @@ async function loadGuduoHomeTabs(){var tabsBox=document.getElementById('guduo-ho
   }
   function enqueue(fn){__boardQ.push(fn);__runBoardQ();}
   function loadOne(id,section,force){
-    return function(){
-      return loadDoubanHome(!!force);
-    };
+    return loadDoubanBundle(!!force);
   }
   function loadGuduoBundle(force){
     return function(){
@@ -17094,14 +17479,29 @@ async function loadGuduoHomeTabs(){var tabsBox=document.getElementById('guduo-ho
       });
     };
   }
+  function loadQqTeaserBundle(force){
+    return function(){
+      if(force){
+        var qt=document.getElementById('qq-teaser-home-tabs');
+        if(qt)qt.dataset.loaded='0';
+      }
+      return Promise.resolve(loadQqTeaserHomeTabs()).then(function(){
+        var tab=document.querySelector('#qq-teaser-home-tabs .theater-filter-tab.active');
+        var cat=tab?tab.getAttribute('data-category')||'剧集':'剧集';
+        return loadQqTeaserHScroll(cat,!!force);
+      });
+    };
+  }
   function fireTarget(t,force){
     if(!t||!t.el)return;
     if(!force && t.el.getAttribute('data-lazy-loaded')==='1')return;
     t.el.setAttribute('data-lazy-loaded','1');
     if(t.kind==='douban'){
-      enqueue(loadOne(t.pair[0],t.pair[1],!!force));
+      enqueue(loadDoubanBundle(!!force));
     }else if(t.kind==='guduo'){
       enqueue(loadGuduoBundle(!!force));
+    }else if(t.kind==='qq-teaser'){
+      enqueue(loadQqTeaserBundle(!!force));
     }else if(t.kind==='platform'){
       enqueue(function(){
         if(window.__reloadPlatformPreviews)window.__reloadPlatformPreviews(!!force);
@@ -17116,13 +17516,12 @@ async function loadGuduoHomeTabs(){var tabsBox=document.getElementById('guduo-ho
   }
   function collectTargets(){
     var targets=[];
-    for(var i=0;i<sections.length;i++){
-      var pair=sections[i];
-      var wrap=document.getElementById(pair[0]+'-hscroll');
-      if(wrap)targets.push({el:wrap,pair:pair,kind:'douban'});
-    }
+    var douban=document.getElementById('douban-hscroll');
+    if(douban)targets.push({el:douban,kind:'douban'});
     var guduo=document.getElementById('guduo-hscroll');
     if(guduo)targets.push({el:guduo,kind:'guduo'});
+    var qqTeaser=document.getElementById('qq-teaser-hscroll');
+    if(qqTeaser)targets.push({el:qqTeaser,kind:'qq-teaser'});
     var plat=document.querySelector('.platform-section');
     if(plat)targets.push({el:plat,kind:'platform'});
     var theater=document.querySelector('.theater-platform-section');
