@@ -1,4 +1,4 @@
-const APP_VERSION = "26.12.19.1.0";
+const APP_VERSION = "26.12.24.1.0";
 const APP_CSS_VERSION = APP_VERSION;
 const TRAKT_AUTH = "https://auth.trakt.tv";
 const TRAKT_API = "https://api.trakt.tv";
@@ -124,6 +124,22 @@ function bjTimeParts(iso) {
   const period = h < 12 ? "上午" : h < 18 ? "下午" : "晚上";
   const timeLabel = `${period}${h > 12 ? h - 12 : h || 12}:${m}`;
   return { timeStr, timeLabel, day: bjDayFromUtcDate(bj) };
+}
+
+/** YYYY-MM-DD -> "YYYY 年 MM 月 DD 日" */
+function fmtAirDateGlobal(d) {
+  if (!d) return "";
+  const m = String(d).match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!m) return "";
+  return m[1] + " 年 " + m[2] + " 月 " + m[3] + " 日";
+}
+function cleanCollectionName(name) {
+  const s = String(name || "")
+    .replace(/[（(]\s*系列\s*[）)]/g, "")
+    .replace(/\s*系列\s*$/g, "")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+  return s || String(name || "系列");
 }
 const THEME_BOOT_SCRIPT = `<script>(function(){try{var K=${JSON.stringify(THEME_STORAGE_KEY)};var t=localStorage.getItem(K);if(t!=='light'&&t!=='dark'&&t!=='system')t='dark';var d=document.documentElement;var dark=(t==='dark')||(t==='system'&&(!window.matchMedia||matchMedia('(prefers-color-scheme: dark)').matches));var resolved=t==='system'?(dark?'dark':'light'):t;d.setAttribute('data-theme',resolved);d.setAttribute('data-theme-pref',t);var c=dark?${JSON.stringify(THEME_COLOR)}:${JSON.stringify(THEME_COLOR_LIGHT)};var tc=document.querySelector('meta[name="theme-color"]');if(tc)tc.setAttribute('content',c);var cs=document.querySelector('meta[name="color-scheme"]');if(cs)cs.setAttribute('content',dark?'dark':'light');var sb=document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]');if(sb)sb.setAttribute('content',dark?'black-translucent':'default');d.style.backgroundColor=c;}catch(e){}})();<\/script>`;
 const FAVICON_URL = "/assets/favicon.ico?v=2";
@@ -11952,13 +11968,52 @@ async function handleApiDetail(request, env, ctx) {
         : Promise.resolve(null),
     ]);
     __seg.watched = Date.now() - __w0;
-    const [tmdbBasic, userProgressRaw, movieHistory, pausedList] =
+    // TMDB + collection in parallel with user progress/history/playback
+    const tmdbWithCollectionP = Promise.resolve(tmdbBasicP).then(
+      async (tmdbBasic) => {
+        let movieCollection = null;
+        try {
+          const colMeta =
+            type === "movie" && tmdbBasic && tmdbBasic.belongs_to_collection
+              ? tmdbBasic.belongs_to_collection
+              : null;
+          const colId =
+            colMeta && colMeta.id != null ? Number(colMeta.id) : NaN;
+          if (Number.isFinite(colId) && colId > 0 && env.TMDB_API_KEY) {
+            movieCollection = await tmdbDetailCached(
+              `/collection/${colId}`,
+              env,
+              ctx,
+            );
+            if (
+              !movieCollection ||
+              typeof movieCollection !== "object" ||
+              movieCollection.__error ||
+              !Array.isArray(movieCollection.parts) ||
+              movieCollection.parts.length < 2
+            ) {
+              movieCollection = null;
+            } else if (!movieCollection.name && colMeta && colMeta.name) {
+              movieCollection = Object.assign({}, movieCollection, {
+                name: colMeta.name,
+              });
+            }
+          }
+        } catch (e) {
+          movieCollection = null;
+        }
+        return { tmdbBasic, movieCollection };
+      },
+    );
+    const [tmdbPack, userProgressRaw, movieHistory, pausedList] =
       await Promise.all([
-        tmdbBasicP,
+        tmdbWithCollectionP,
         userProgressP,
         movieHistoryP,
         pausedListP,
       ]);
+    const tmdbBasic = tmdbPack && tmdbPack.tmdbBasic;
+    const movieCollection = (tmdbPack && tmdbPack.movieCollection) || null;
     __seg.core = Date.now() - __t0;
     const __pt = traktProgressTotals(userProgressRaw);
     const userProgress =
@@ -12083,7 +12138,7 @@ async function handleApiDetail(request, env, ctx) {
       (tmdbBasic &&
         (tmdbBasic.imdb_id ||
           (tmdbBasic.external_ids && tmdbBasic.external_ids.imdb_id))) ||
-      (entity.ids && entity.ids.imdb) ||
+      (entity && entity.ids && entity.ids.imdb) ||
       null;
     let bodyHtml;
     try {
@@ -12113,6 +12168,7 @@ async function handleApiDetail(request, env, ctx) {
         coolingSec: rateLimitedNow
           ? traktRateLimitedRemaining(userKey)
           : 0,
+        collection: movieCollection,
       });
     } catch (renderErr) {
       const dbg =
@@ -13690,6 +13746,74 @@ function traktProgressTotals(p) {
   const synthetic = !(Number(p.aired) > 0);
   return { aired: aired > 0 ? aired : completed, completed, lastAt, synthetic };
 }
+
+function renderMovieCollectionHtml(collection, tmdb) {
+  if (
+    !collection ||
+    !Array.isArray(collection.parts) ||
+    collection.parts.length < 2
+  )
+    return "";
+  try {
+    const curId = tmdb && tmdb.id != null ? Number(tmdb.id) : NaN;
+    const colName = cleanCollectionName(
+      collection.name ||
+        (tmdb &&
+          tmdb.belongs_to_collection &&
+          tmdb.belongs_to_collection.name) ||
+        "系列",
+    );
+    const parts = collection.parts
+      .filter((p) => p && p.id != null && Number(p.id) > 0)
+      .slice()
+      .sort((a, b) => {
+        const da = String((a && a.release_date) || "");
+        const db = String((b && b.release_date) || "");
+        if (da && db) return da.localeCompare(db);
+        if (da) return -1;
+        if (db) return 1;
+        return Number(a.id) - Number(b.id);
+      });
+    if (parts.length < 2) return "";
+    const cards = parts
+      .map((p, i) => {
+        const pid = Number(p.id);
+        const isCur = Number.isFinite(curId) && pid === curId;
+        const stillPath = p.backdrop_path || p.poster_path || "";
+        // w500 is enough for horizontal cards; saves bandwidth
+        const stillUrl = stillPath ? tmdbPoster(stillPath, "w500") : null;
+        const stillHtml = stillUrl
+          ? `<img src="${tmdbProxyUrl(stillUrl)}" loading="lazy" decoding="async" alt="">`
+          : `<div class="ep-still-ph" aria-hidden="true">🎬</div>`;
+        const year = ((p.release_date || "") + "").slice(0, 4);
+        const air = fmtAirDateGlobal(p.release_date);
+        const pTitle = p.title || p.original_title || `第 ${i + 1} 部`;
+        const titleHtml = year
+          ? `<span class="ep-num">${esc(year)}</span> ${esc(pTitle)}`
+          : esc(pTitle);
+        const metaHtml = air
+          ? `<div class="ep-card-meta"><span>${esc(air)}</span></div>`
+          : "";
+        if (isCur) {
+          return `<div class="ep-card current-ep" data-collection-part="${esc(String(pid))}" aria-current="true"><div class="ep-card-still">${stillHtml}</div><div class="ep-card-title">${titleHtml}</div>${metaHtml}</div>`;
+        }
+        return `<div class="ep-card clickable" data-detail-type="movie" data-detail-id="tmdb-${esc(String(pid))}" role="button" tabindex="0"><div class="ep-card-still">${stillHtml}</div><div class="ep-card-title">${titleHtml}</div>${metaHtml}</div>`;
+      })
+      .join("");
+    return (
+      `<section class="d-section collection-section">` +
+      `<h2 class="d-section-title">` +
+      `<span class="collection-label">系列</span>` +
+      `<span class="collection-name">${esc(colName)}</span>` +
+      `<span class="collection-count">${parts.length} 部</span></h2>` +
+      `<div class="seasons-block collection-block" data-collection-id="${esc(String(collection.id || ""))}">` +
+      `<div class="ep-grid season-body collection-body" data-loaded="1">${cards}</div>` +
+      `</div></section>`
+    );
+  } catch (e) {
+    return "";
+  }
+}
 function renderDetailFragment(d) {
   const type = d.type,
     entity = d.entity,
@@ -13710,23 +13834,24 @@ function renderDetailFragment(d) {
     isMovie = type === "movie",
     imdbId = d.imdbId || null,
     deferExtras = !!d.deferExtras,
-    watchedEpIds = d.watchedEpIds || null;
-  const title = (tmdb && (tmdb.title || tmdb.name)) || entity.title || "",
-    overview = (tmdb && tmdb.overview) || entity.overview || "",
+    watchedEpIds = d.watchedEpIds || null,
+    collection = d.collection || null;
+  const title = (tmdb && (tmdb.title || tmdb.name)) || (entity && entity.title) || "",
+    overview = (tmdb && tmdb.overview) || (entity && entity.overview) || "",
     year =
       (
         ((tmdb && tmdb.release_date) || (tmdb && tmdb.first_air_date) || "") +
         ""
-      ).slice(0, 4) || (entity.year ? String(entity.year) : ""),
+      ).slice(0, 4) || ((entity && entity.year) ? String(entity.year) : ""),
     tmdbRating =
       tmdb && tmdb.vote_average != null && Number(tmdb.vote_average) > 0
         ? Number(tmdb.vote_average)
         : null,
-    traktRating = entity.rating ? Number(entity.rating) : null,
+    traktRating = entity && entity.rating ? Number(entity.rating) : null,
     runtimeMin =
       (tmdb && tmdb.runtime) ||
       (tmdb && tmdb.episode_run_time && tmdb.episode_run_time[0]) ||
-      entity.runtime ||
+      (entity && entity.runtime) ||
       0,
     runtimeStr = runtimeMin
       ? runtimeMin >= 60
@@ -13735,7 +13860,7 @@ function renderDetailFragment(d) {
       : "",
     genres =
       (tmdb && tmdb.genres && tmdb.genres.map((g) => g.name).join(" · ")) ||
-      (entity.genres || []).join(" · "),
+      ((entity && entity.genres) || []).join(" · "),
     poster =
       tmdb && tmdb.poster_path
         ? tmdbPoster(tmdb.poster_path, "w500")
@@ -13744,8 +13869,8 @@ function renderDetailFragment(d) {
       tmdb && tmdb.backdrop_path
         ? tmdbPoster(tmdb.backdrop_path, "w780")
         : null,
-    tagline = entity.tagline || "",
-    showSlug = (entity.ids && entity.ids.slug) || "",
+    tagline = (entity && entity.tagline) || "",
+    showSlug = (entity && entity.ids && entity.ids.slug) || "",
     doubanQuery = ((title || "") + (year ? " " + year : "")).trim(),
     doubanUrl = doubanQuery
       ? `${DOUBAN_SEARCH}?search_text=${encodeURIComponent(doubanQuery)}`
@@ -13754,7 +13879,7 @@ function renderDetailFragment(d) {
     imdbId ||
     (tmdb &&
       (tmdb.imdb_id || (tmdb.external_ids && tmdb.external_ids.imdb_id))) ||
-    (entity.ids && entity.ids.imdb) ||
+    (entity && entity.ids && entity.ids.imdb) ||
     null;
   const pausedEpInfo = () => {
     if (!pausedEntry || !pausedEntry.episode) return null;
@@ -14049,6 +14174,10 @@ function renderDetailFragment(d) {
       })
       .join("")}</div></div><button type="button" class="ep-quick-btn" aria-label="快速选集" title="快速选集"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg><span>快速选集</span></button><div class="ep-quick-panel"></div><div class="ep-grid season-body"></div></div>`;
   }
+  if (isMovie && !seasonsHtml && collection) {
+    seasonsHtml = renderMovieCollectionHtml(collection, tmdb);
+  }
+
   const rootAttrs = ` data-tmdb-id="${esc(String((tmdb && tmdb.id) || ""))}" data-imdb-id="${esc(String(finalImdbId || ""))}" data-trakt-id="${esc(String(traktId || ""))}" data-douban-query="${esc(doubanQuery)}"`;
   return `<div class="detail-wrap"${rootAttrs}><div class="detail-hero">${backdrop ? `<img class="detail-bg" src="${tmdbProxyUrl(backdrop)}" alt="" fetchpriority="high" decoding="async">` : ""}<div class="detail-inner">${poster ? `<img class="detail-poster" src="${tmdbProxyUrl(poster)}" alt="" fetchpriority="high" decoding="async">` : `<div class="detail-poster detail-poster-ph">${isMovie ? "🎬" : "📺"}</div>`}<div class="detail-info"><h1 class="detail-title">${esc(title)}</h1>${tagline ? `<div class="detail-tagline">${esc(tagline)}</div>` : ""}<div class="detail-meta">${year ? `<span>${esc(year)}</span>` : ""}${runtimeStr ? `<span>${esc(runtimeStr)}</span>` : ""}</div>${ratingsSectionHtml}${genres ? `<div class="detail-genres">${esc(genres)}</div>` : ""}${overview ? `<p class="detail-overview" role="button" tabindex="0" title="点击展开/收起全文" onclick="this.classList.toggle('expanded')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();this.classList.toggle('expanded')}">${esc(overview)}</p>` : ""}${statusHtml}${actionsHtml}</div></div></div><div class="detail-body">${seasonsHtml}${castSectionHtml}${trailersSectionHtml}${recsSectionHtml}</div></div>`;
 }
@@ -14121,12 +14250,7 @@ function renderSeasonEpisodes(
       }
     }
   }
-  const fmtAirDate = (d) => {
-    if (!d) return "";
-    const m = String(d).match(/^(\d{4})-(\d{2})-(\d{2})/);
-    if (!m) return d;
-    return `${m[1]} 年 ${m[2]} 月 ${m[3]} 日`;
-  };
+  const fmtAirDate = (d) => fmtAirDateGlobal(d) || (d ? String(d) : "");
   const unknownTip = unknownState
     ? `<div class="ep-unknown-tip">Trakt 限流中，已看标记暂时无法显示。列表和播放入口不受影响，记录也没有丢失，稍后重开本页即可。</div>`
     : "";
@@ -17551,7 +17675,7 @@ async function loadDoubanHomeTabs(){return window.__boardDouban.loadTabs();}
   window.__reloadDoubanSections=start;
 })();
 window.__detailHtmlCache=window.__detailHtmlCache||new Map();
-function __detailCacheKey(type,id){return type+'/'+id;}
+function __detailCacheKey(type,id){return '26.12.23.3.0:'+String(type)+'/'+String(id);}
 function __getDetailCached(type,id){try{var k=__detailCacheKey(type,id),v=window.__detailHtmlCache.get(k);if(v&&(Date.now()-v.t)<120000&&typeof v.h==='string'&&v.h)return v.h;window.__detailHtmlCache.delete(k);}catch(e){}return null;}
 function __putDetailCached(type,id,html){try{if(typeof html==='string'&&html)window.__detailHtmlCache.set(__detailCacheKey(type,id),{h:html,t:Date.now()});}catch(e){}}
 function __clearDetailCache(){try{window.__detailHtmlCache.clear();}catch(e){}}
@@ -17668,7 +17792,7 @@ function __skSummary(){
     +'</div>';
 }
 window.__retryDetail=function(){if(window.__traktCoolingUntil&&Date.now()<window.__traktCoolingUntil){var left=Math.ceil((window.__traktCoolingUntil-Date.now())/1000);if(window.__toast)window.__toast('Trakt 冷却中，约 '+left+' 秒后再试',{type:'warn',duration:2500});return;}if(window.__lastDetailType&&window.__lastDetailId)openDetail(window.__lastDetailType,window.__lastDetailId,false);};
-function __detailDeferLoad(type,jump){var wrap=document.getElementById('modal-body');if(!wrap)return;var root=wrap.querySelector('.detail-wrap')||wrap;var tmdbId=root.dataset.tmdbId||'';var imdbId=root.dataset.imdbId||'';var block=wrap.querySelector('.seasons-block');if(block){var body0=block.querySelector('.season-body');var firstOpt=block.querySelector('.season-pick-opt');var targetOpt=firstOpt;if(jump&&jump.season!=null){var jOpt=block.querySelector('.season-pick-opt[data-season="'+String(Number(jump.season))+'"]');if(jOpt)targetOpt=jOpt;}var afterLoad=null;if(jump&&jump.episode!=null){afterLoad=function(body){try{var card=body&&body.querySelector('.ep-card[data-num="'+String(Number(jump.episode))+'"]');if(!card)return;var olds=body.querySelectorAll('.ep-card.current-ep');for(var oi=0;oi<olds.length;oi++)olds[oi].classList.remove('current-ep');card.classList.add('current-ep');try{card.scrollIntoView({behavior:'smooth',inline:'center',block:'nearest'});}catch(err){if(card.scrollIntoView)card.scrollIntoView();}}catch(err){}};}if(body0&&!body0.dataset.loaded&&!body0.dataset.loading&&targetOpt){var allOpts=block.querySelectorAll('.season-pick-opt');for(var oi=0;oi<allOpts.length;oi++)allOpts[oi].classList.remove('on');targetOpt.classList.add('on');var curEl=block.querySelector('.season-pick-cur');var nameEl0=targetOpt.querySelector('.season-pick-name');if(curEl&&nameEl0)curEl.textContent=nameEl0.textContent;__loadSeasonEps(block,targetOpt.dataset.season,targetOpt.dataset.epTotal,false,afterLoad);}else if(afterLoad&&body0&&body0.dataset.loaded){afterLoad(body0);}}var placeholders=wrap.querySelectorAll('[data-defer-section]');var __traktSlot=wrap.querySelector('[data-trakt-slot]');if(!placeholders.length&&!__traktSlot)return;var url='/api/detail-extras?type='+encodeURIComponent(type)+'&tmdb='+encodeURIComponent(tmdbId)+'&imdb='+encodeURIComponent(imdbId)+'&trakt='+encodeURIComponent(root.dataset.traktId||'');fetch(url,{credentials:'same-origin'}).then(function(r){return r.ok?r.json():null;}).then(function(data){if(!data)return;placeholders.forEach(function(el){var section=el.dataset.deferSection;var html=data[section+'Html']||'';if(section==='ratings'){if(html)el.innerHTML=html;else el.remove();return;}var parent=el.closest('.d-section')||el;if(!html){if(section==='trailers'){el.innerHTML='<p class="person-sub" style="padding:8px 0;color:var(--text-mute,#71717a);font-size:.85rem">暂无预告片</p>';el.removeAttribute('data-defer-section');}else{parent.style.display='none';}return;}el.innerHTML=html;el.removeAttribute('data-defer-section');});var __ts=wrap.querySelector('[data-trakt-slot=\"status\"]');if(__ts)__ts.outerHTML=data.traktStatusHtml||'<div class=\"d-status\"><div class=\"d-status-icon\">○</div><div class=\"d-status-body\"><div class=\"d-status-title\">未观看</div><div class=\"d-status-sub\">还没有在 Trakt 上标记</div></div>';var __ta=wrap.querySelector('[data-trakt-slot=\"actions\"]');if(__ta){if(data.traktActionsHtml)__ta.outerHTML=data.traktActionsHtml;else __ta.removeAttribute('data-trakt-slot');}if(window.__scheduleEnrich)window.__scheduleEnrich();}).catch(function(){placeholders.forEach(function(el){if(el.dataset.deferSection==='ratings'){el.remove();return;}var parent=el.closest('.d-section')||el;parent.style.display='none';});var __tsx=wrap.querySelector('[data-trakt-slot=\"status\"]');if(__tsx){__tsx.innerHTML='<div class="d-status"><div class="d-status-icon">○</div><div class="d-status-body"><div class="d-status-title">未观看</div><div class="d-status-sub">还没有在 Trakt 上标记</div></div></div>';__tsx.removeAttribute('data-trakt-slot');}});};
+function __detailDeferLoad(type,jump){var wrap=document.getElementById('modal-body');if(!wrap)return;var root=wrap.querySelector('.detail-wrap')||wrap;var tmdbId=root.dataset.tmdbId||'';var imdbId=root.dataset.imdbId||'';try{var colCur=wrap.querySelector('.collection-block .ep-card.current-ep');if(colCur){setTimeout(function(){try{colCur.scrollIntoView({behavior:'smooth',inline:'center',block:'nearest'});}catch(e){try{colCur.scrollIntoView();}catch(e2){}}},60);}}catch(e){}var block=wrap.querySelector('.seasons-block:not(.collection-block)');if(!block){var allBlocks=wrap.querySelectorAll('.seasons-block');for(var bi=0;bi<allBlocks.length;bi++){if(!allBlocks[bi].classList.contains('collection-block')){block=allBlocks[bi];break;}}}if(block){var body0=block.querySelector('.season-body');var firstOpt=block.querySelector('.season-pick-opt');var targetOpt=firstOpt;if(jump&&jump.season!=null){var jOpt=block.querySelector('.season-pick-opt[data-season="'+String(Number(jump.season))+'"]');if(jOpt)targetOpt=jOpt;}var afterLoad=null;if(jump&&jump.episode!=null){afterLoad=function(body){try{var card=body&&body.querySelector('.ep-card[data-num="'+String(Number(jump.episode))+'"]');if(!card)return;var olds=body.querySelectorAll('.ep-card.current-ep');for(var oi=0;oi<olds.length;oi++)olds[oi].classList.remove('current-ep');card.classList.add('current-ep');try{card.scrollIntoView({behavior:'smooth',inline:'center',block:'nearest'});}catch(err){if(card.scrollIntoView)card.scrollIntoView();}}catch(err){}};}if(body0&&!body0.dataset.loaded&&!body0.dataset.loading&&targetOpt){var allOpts=block.querySelectorAll('.season-pick-opt');for(var oi=0;oi<allOpts.length;oi++)allOpts[oi].classList.remove('on');targetOpt.classList.add('on');var curEl=block.querySelector('.season-pick-cur');var nameEl0=targetOpt.querySelector('.season-pick-name');if(curEl&&nameEl0)curEl.textContent=nameEl0.textContent;__loadSeasonEps(block,targetOpt.dataset.season,targetOpt.dataset.epTotal,false,afterLoad);}else if(afterLoad&&body0&&body0.dataset.loaded){afterLoad(body0);}}var placeholders=wrap.querySelectorAll('[data-defer-section]');var __traktSlot=wrap.querySelector('[data-trakt-slot]');if(!placeholders.length&&!__traktSlot)return;var url='/api/detail-extras?type='+encodeURIComponent(type)+'&tmdb='+encodeURIComponent(tmdbId)+'&imdb='+encodeURIComponent(imdbId)+'&trakt='+encodeURIComponent(root.dataset.traktId||'');fetch(url,{credentials:'same-origin'}).then(function(r){return r.ok?r.json():null;}).then(function(data){if(!data)return;placeholders.forEach(function(el){var section=el.dataset.deferSection;var html=data[section+'Html']||'';if(section==='ratings'){if(html)el.innerHTML=html;else el.remove();return;}var parent=el.closest('.d-section')||el;if(!html){if(section==='trailers'){el.innerHTML='<p class="person-sub" style="padding:8px 0;color:var(--text-mute,#71717a);font-size:.85rem">暂无预告片</p>';el.removeAttribute('data-defer-section');}else{parent.style.display='none';}return;}el.innerHTML=html;el.removeAttribute('data-defer-section');});var __ts=wrap.querySelector('[data-trakt-slot=\"status\"]');if(__ts)__ts.outerHTML=data.traktStatusHtml||'<div class=\"d-status\"><div class=\"d-status-icon\">○</div><div class=\"d-status-body\"><div class=\"d-status-title\">未观看</div><div class=\"d-status-sub\">还没有在 Trakt 上标记</div></div>';var __ta=wrap.querySelector('[data-trakt-slot=\"actions\"]');if(__ta){if(data.traktActionsHtml)__ta.outerHTML=data.traktActionsHtml;else __ta.removeAttribute('data-trakt-slot');}if(window.__scheduleEnrich)window.__scheduleEnrich();}).catch(function(){placeholders.forEach(function(el){if(el.dataset.deferSection==='ratings'){el.remove();return;}var parent=el.closest('.d-section')||el;parent.style.display='none';});var __tsx=wrap.querySelector('[data-trakt-slot=\"status\"]');if(__tsx){__tsx.innerHTML='<div class="d-status"><div class="d-status-icon">○</div><div class="d-status-body"><div class="d-status-title">未观看</div><div class="d-status-sub">还没有在 Trakt 上标记</div></div></div>';__tsx.removeAttribute('data-trakt-slot');}});};
 window.__detailDeferLoad=__detailDeferLoad;
 function __stopTrailers(){try{var root=document.getElementById('modal-body')||document.getElementById('modal')||document;var frames=root.querySelectorAll('.trailer-frame iframe, iframe[src*="youtube"]');frames.forEach(function(iframe){try{iframe.src='about:blank';}catch(e){}try{iframe.remove();}catch(e){}});var cards=root.querySelectorAll('.trailer-card.playing');cards.forEach(function(c){c.classList.remove('playing');var f=c.querySelector('.trailer-frame');if(f)f.innerHTML='';});var vids=root.querySelectorAll('video');vids.forEach(function(v){try{v.pause();v.removeAttribute('src');v.load();}catch(e){}});}catch(e){}}
 function closeDetail(push=true){const modal=document.getElementById('modal');if(!modal)return;__stopTrailers();modal.classList.remove('open');document.body.style.overflow='';if(push&&location.pathname.startsWith('/detail/')){try{history.replaceState(null,'','/');}catch(e){}}}window.closeDetail=closeDetail;window.__stopTrailers=__stopTrailers;
@@ -19568,6 +19692,54 @@ html[data-theme="light"] .cw-bar-fill {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+.collection-section .d-section-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.collection-section .collection-label {
+  flex: none;
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: #fff;
+  background: linear-gradient(135deg, #7c3aed, #a78bfa);
+  padding: 2px 8px;
+  border-radius: 6px;
+  line-height: 1.4;
+}
+html[data-theme="light"] .collection-section .collection-label {
+  color: #fff;
+}
+.collection-section .collection-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.collection-section .collection-count,
+.collection-block .collection-count {
+  flex: none;
+  margin-left: 0;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--text-mute, #a1a1aa);
+  background: rgba(127, 127, 127, 0.12);
+  border: 1px solid rgba(127, 127, 127, 0.16);
+}
+.collection-block {
+  margin: 0;
+}
+.collection-block .ep-grid {
+  margin-top: 4px;
+}
+.collection-block .ep-card.current-ep {
+  cursor: default;
+  pointer-events: none;
 }
 .season-pick-btn .chev {
   flex-shrink: 0;
