@@ -1,4 +1,4 @@
-const APP_VERSION = "26.12.24.1.0";
+const APP_VERSION = "26.12.24.1.1";
 const APP_CSS_VERSION = APP_VERSION;
 const TRAKT_AUTH = "https://auth.trakt.tv";
 const TRAKT_API = "https://api.trakt.tv";
@@ -396,6 +396,57 @@ function jsonResp(data, headers, status) {
     ),
   });
 }
+/**
+ * Unified API error response.
+ * Shape: { ok:false, error, hint?, code?, rateLimited?, retryAfter?, cooling?, source?, ...extra }
+ */
+function apiError(message, opts = {}) {
+  const status = opts.status != null ? Number(opts.status) : 502;
+  const cooling =
+    opts.cooling != null
+      ? Number(opts.cooling)
+      : opts.retryAfter != null
+        ? Number(opts.retryAfter)
+        : null;
+  const source = opts.source || null;
+  const error = humanizeApiError(message, { cooling, source });
+  const body = { ok: false, error };
+  if (opts.code) body.code = String(opts.code);
+  if (opts.hint) body.hint = String(opts.hint);
+  if (opts.rateLimited) body.rateLimited = true;
+  if (opts.retryAfter != null && Number.isFinite(Number(opts.retryAfter))) {
+    body.retryAfter = Math.ceil(Number(opts.retryAfter));
+    body.cooling = body.retryAfter;
+  } else if (cooling != null && Number.isFinite(cooling) && cooling > 0) {
+    body.cooling = Math.ceil(cooling);
+  }
+  if (source) body.source = source;
+  if (opts.extra && typeof opts.extra === "object") {
+    for (const k of Object.keys(opts.extra)) {
+      if (body[k] === undefined) body[k] = opts.extra[k];
+    }
+  }
+  const headers = Object.assign(
+    { "Content-Type": CT_JSON, "Cache-Control": CC_NO_STORE },
+    opts.headers || {},
+  );
+  if (body.retryAfter != null) headers["Retry-After"] = String(body.retryAfter);
+  return new Response(JSON.stringify(body), { status, headers });
+}
+function apiOk(data, opts = {}) {
+  const status = opts.status != null ? Number(opts.status) : 200;
+  const body =
+    data && typeof data === "object" && !Array.isArray(data)
+      ? Object.assign({ ok: true }, data)
+      : { ok: true, data };
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: Object.assign(
+      { "Content-Type": CT_JSON, "Cache-Control": CC_NO_STORE },
+      opts.headers || {},
+    ),
+  });
+}
 const __enrichHits = new Map();
 function clientIp(request) {
   return request.headers.get("CF-Connecting-IP") || "unknown";
@@ -626,7 +677,8 @@ async function fetchT(url, opts = {}, ms = 8000, userKey) {
       clearTimeout(t);
     }
   };
-  if (!isTrakt) return doFetch();
+  // auth.trakt.tv must not share api.trakt.tv serial queue — login would stall under load
+  if (!isTrakt || isAuthHost) return doFetch();
   const run = __traktFetchQ.then(async () => {
     const wait = Math.max(0, __traktFetchLast + 1000 - Date.now());
     if (wait > 0) await sleep(Math.min(wait, 20000));
@@ -2877,13 +2929,11 @@ function humanizeApiError(codeOrMsg, extra) {
   return s || "操作失败，请稍后重试";
 }
 function unauthorizedJson() {
-  return Response.json(
-    { error: humanizeApiError("unauthorized") },
-    {
-      status: 401,
-      headers: { "Set-Cookie": clearCookieHeader() },
-    },
-  );
+  return apiError("unauthorized", {
+    status: 401,
+    code: "unauthorized",
+    headers: { "Set-Cookie": clearCookieHeader() },
+  });
 }
 function unauthorizedHtml() {
   return new Response(humanizeApiError("unauthorized"), {
@@ -2895,11 +2945,22 @@ function authJson(auth, needsCookieUpdate, data, status = 200) {
   const headers = { "Content-Type": CT_JSON, "Cache-Control": CC_NO_STORE };
   if (needsCookieUpdate && auth)
     headers["Set-Cookie"] = buildCookie(auth, auth.trakt_id);
-  if (data && typeof data === "object" && data.error != null) {
-    data = {
-      ...data,
-      error: humanizeApiError(data.error, { cooling: data.cooling, source: data.source }),
-    };
+  if (data && typeof data === "object") {
+    const hasErr = data.error != null && data.error !== "";
+    if (hasErr) {
+      data = {
+        ...data,
+        ok: false,
+        error: humanizeApiError(data.error, {
+          cooling: data.cooling,
+          source: data.source,
+        }),
+      };
+    } else if (data.ok === undefined && status < 400) {
+      data = { ok: true, ...data };
+    } else if (status >= 400 && data.ok === undefined) {
+      data = { ok: false, ...data };
+    }
   }
   return new Response(JSON.stringify(data), { status, headers });
 }
@@ -3030,6 +3091,14 @@ async function traktSyncAction(
         : okMessage;
   return authJson(auth, needsCookieUpdate, okBody);
 }
+/** Headers for auth.trakt.tv device OAuth (no bearer yet) */
+function authJsonHeaders() {
+  return {
+    "Content-Type": "application/json",
+    Accept: "application/json",
+    "User-Agent": appUserAgent(),
+  };
+}
 async function handleDevice(request, env, ctx) {
   const ip = clientIp(request);
   const url = new URL(request.url);
@@ -3037,15 +3106,20 @@ async function handleDevice(request, env, ctx) {
   if (force) await clearAuthCooldown(ip, ctx);
   const cd = await authCooldownRemaining(ip);
   if (cd > 0 && !force) {
-    return Response.json(
-      {
-        error: `授权接口冷却中，请 ${cd} 秒后再试（或点强制重试）`,
-        rateLimited: true,
-        retryAfter: cd,
-        canForce: true,
-      },
-      { status: 429, headers: { "Retry-After": String(cd) } },
-    );
+    return apiError(`授权接口冷却中，请 ${cd} 秒后再试（或点强制重试）`, {
+      status: 429,
+      code: "auth_cooldown",
+      rateLimited: true,
+      retryAfter: cd,
+      extra: { canForce: true },
+    });
+  }
+  if (!env.TRAKT_CLIENT_ID) {
+    return apiError("服务器未配置 TRAKT_CLIENT_ID", {
+      status: 500,
+      code: "missing_client_id",
+      hint: "请在 Cloudflare Worker 环境变量中设置 Trakt 应用 Client ID",
+    });
   }
   const codeVerifier = randomString(64),
     codeChallenge = await pkceChallenge(codeVerifier);
@@ -3062,12 +3136,29 @@ async function handleDevice(request, env, ctx) {
           code_challenge_method: "S256",
         }),
       },
-      10000,
+      15000,
     );
   } catch (e) {
-    return Response.json(
-      { error: "网络请求失败，请稍后重试" },
-      { status: 502 },
+    const msg = String((e && (e.name || e.message)) || e || "");
+    const isAbort =
+      /AbortError|aborted|The operation was aborted/i.test(msg) ||
+      (e && e.name === "AbortError");
+    const isRef = /ReferenceError/i.test(msg);
+    return apiError(
+      isAbort
+        ? "连接 Trakt 授权服务超时，请稍后重试"
+        : isRef
+          ? "服务器内部错误，请稍后重试"
+          : "网络请求失败，请稍后重试",
+      {
+        status: isRef ? 500 : 502,
+        code: isAbort ? "auth_timeout" : isRef ? "server_error" : "network_error",
+        hint: isAbort
+          ? "Worker 访问 auth.trakt.tv 超时（15s）"
+          : isRef
+            ? msg.slice(0, 120)
+            : "无法连接到 auth.trakt.tv（" + msg.slice(0, 80) + "）",
+      },
     );
   }
   if (!res.ok) {
@@ -3080,32 +3171,32 @@ async function handleDevice(request, env, ctx) {
         maxSec: 90,
       });
       await markAuthCooldown(ip, waitSec, ctx);
-      return Response.json(
+      return apiError(
+        isCf
+          ? `被 Cloudflare 拦截，约 ${waitSec} 秒后可重试（可点强制重试）`
+          : `Trakt 授权接口限流，请 ${waitSec} 秒后再获取设备码`,
         {
-          error: isCf
-            ? `被 Cloudflare 拦截，约 ${waitSec} 秒后可重试（可点强制重试）`
-            : `Trakt 授权接口限流，请 ${waitSec} 秒后再获取设备码`,
+          status: 429,
+          code: "rate_limited",
           rateLimited: true,
           retryAfter: waitSec,
           source: isCf ? "cloudflare" : "trakt",
-          canForce: true,
+          extra: { canForce: true },
         },
-        { status: 429, headers: { "Retry-After": String(waitSec) } },
       );
     }
     if (res.status === 403) {
-      return Response.json(
-        {
-          error: "Trakt 拒绝了请求",
-          hint: "TRAKT_CLIENT_ID 可能不正确",
-        },
-        { status: 502 },
-      );
+      return apiError("Trakt 拒绝了请求", {
+        status: 502,
+        code: "forbidden",
+        hint: "TRAKT_CLIENT_ID 可能不正确",
+      });
     }
-    return Response.json(
-      { error: "Trakt 服务暂时不可用，请稍后重试" },
-      { status: 502 },
-    );
+    return apiError("Trakt 服务暂时不可用，请稍后重试", {
+      status: 502,
+      code: "trakt_unavailable",
+      hint: res.status ? "HTTP " + res.status : null,
+    });
   }
   const data = await res.json(),
     state = b64urlEncode(
@@ -3114,7 +3205,7 @@ async function handleDevice(request, env, ctx) {
         code_verifier: codeVerifier,
       }),
     );
-  return Response.json({
+  return apiOk({
     state,
     user_code: data.user_code,
     verification_url: ACTIVATE_URL,
@@ -3126,10 +3217,13 @@ async function handlePoll(request, env, ctx) {
   const ip = clientIp(request);
   const cd = await authCooldownRemaining(ip);
   if (cd > 0) {
-    return Response.json(
-      { error: "cooling", status: "rate_limited", retryAfter: cd },
-      { status: 429, headers: { "Retry-After": String(cd) } },
-    );
+    return apiError("cooling", {
+      status: 429,
+      code: "auth_cooldown",
+      rateLimited: true,
+      retryAfter: cd,
+      extra: { status: "rate_limited" },
+    });
   }
   let body;
   try {
@@ -3161,9 +3255,22 @@ async function handlePoll(request, env, ctx) {
       10000,
     );
   } catch (e) {
-    return Response.json(
-      { status: "network_error", detail: String(e) },
-      { status: 502 },
+    const msg = String((e && (e.name || e.message)) || e || "");
+    const isAbort =
+      /AbortError|aborted|The operation was aborted/i.test(msg) ||
+      (e && e.name === "AbortError");
+    return apiError(
+      isAbort
+        ? "连接 Trakt 授权服务超时，请稍后重试"
+        : "网络请求失败，请稍后重试",
+      {
+        status: 502,
+        code: isAbort ? "auth_timeout" : "network_error",
+        extra: {
+          status: "network_error",
+          detail: String(e && e.message ? e.message : e).slice(0, 120),
+        },
+      },
     );
   }
   if (res.ok) {
@@ -14918,6 +15025,18 @@ function renderLoginPage(posters) {
   }).join("");
 })()}</div><div class="login-card"><h1 class="login-title">MineTrakt</h1><p class="login-sub">你的追剧助手</p><div id="login-area" class="login-area"><button type="button" class="btn-primary login-btn" id="login-btn" >使用 Trakt 登录</button></div><p class="login-hint">登录后同步观看进度、日历和记录</p></div></div><script>
 function __esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
+
+function __loginErrHtml(title, err){
+  err=err||{};
+  var msg=(err.error&&String(err.error))||'服务器暂时没有响应，请稍后再试';
+  var hint=err.hint?String(err.hint):'';
+  var code=err.code?String(err.code):'';
+  var html='<div class="err-box"><p class="err-title">'+__esc(title)+'</p><p class="err">'+__esc(msg)+'</p>';
+  if(hint)html+='<p class="hint">'+__esc(hint)+'</p>';
+  if(code)html+='<p class="hint" style="opacity:.55">code: '+__esc(code)+'</p>';
+  html+='</div><button class="btn-primary" onclick="startLogin()">重试</button>';
+  return html;
+}
 async function startLogin(force){
   var area=document.getElementById('login-area');
   window.__loginGen=(window.__loginGen||0)+1;
@@ -14928,7 +15047,7 @@ async function startLogin(force){
   try{r=await fetch(url);}
   catch(e){
     if(gen!==window.__loginGen)return;
-    area.innerHTML='<div class="err-box"><p class="err-title">网络好像断了</p><p class="err">连不上服务器，请检查网络后再试</p></div><button class="btn-primary" onclick="startLogin()">重试</button>';
+    area.innerHTML=__loginErrHtml('网络好像断了',{error:'连不上服务器，请检查网络后再试',code:'client_network'});
     return;
   }
   if(gen!==window.__loginGen)return;
@@ -14951,7 +15070,7 @@ async function startLogin(force){
       },1000);
       return;
     }
-    area.innerHTML='<div class="err-box"><p class="err-title">没拿到验证码</p><p class="err">'+__esc((err.error&&String(err.error))||'服务器暂时没有响应，请稍后再试')+'</p>'+(err.hint?'<p class="hint">'+__esc(err.hint)+'</p>':'')+'</div><button class="btn-primary" onclick="startLogin()">重试</button>';
+    area.innerHTML=__loginErrHtml('没拿到验证码',err);
     return;
   }
   var d=await r.json();
@@ -17675,7 +17794,7 @@ async function loadDoubanHomeTabs(){return window.__boardDouban.loadTabs();}
   window.__reloadDoubanSections=start;
 })();
 window.__detailHtmlCache=window.__detailHtmlCache||new Map();
-function __detailCacheKey(type,id){return '26.12.23.3.0:'+String(type)+'/'+String(id);}
+function __detailCacheKey(type,id){return '26.12.23.3.3:'+String(type)+'/'+String(id);}
 function __getDetailCached(type,id){try{var k=__detailCacheKey(type,id),v=window.__detailHtmlCache.get(k);if(v&&(Date.now()-v.t)<120000&&typeof v.h==='string'&&v.h)return v.h;window.__detailHtmlCache.delete(k);}catch(e){}return null;}
 function __putDetailCached(type,id,html){try{if(typeof html==='string'&&html)window.__detailHtmlCache.set(__detailCacheKey(type,id),{h:html,t:Date.now()});}catch(e){}}
 function __clearDetailCache(){try{window.__detailHtmlCache.clear();}catch(e){}}
