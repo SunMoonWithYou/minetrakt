@@ -1,4 +1,4 @@
-const APP_VERSION = "26.12.24.1.1";
+const APP_VERSION = "26.12.28.1.0";
 const APP_CSS_VERSION = APP_VERSION;
 const TRAKT_AUTH = "https://auth.trakt.tv";
 const TRAKT_API = "https://api.trakt.tv";
@@ -142,10 +142,12 @@ function cleanCollectionName(name) {
   return s || String(name || "系列");
 }
 const THEME_BOOT_SCRIPT = `<script>(function(){try{var K=${JSON.stringify(THEME_STORAGE_KEY)};var t=localStorage.getItem(K);if(t!=='light'&&t!=='dark'&&t!=='system')t='dark';var d=document.documentElement;var dark=(t==='dark')||(t==='system'&&(!window.matchMedia||matchMedia('(prefers-color-scheme: dark)').matches));var resolved=t==='system'?(dark?'dark':'light'):t;d.setAttribute('data-theme',resolved);d.setAttribute('data-theme-pref',t);var c=dark?${JSON.stringify(THEME_COLOR)}:${JSON.stringify(THEME_COLOR_LIGHT)};var tc=document.querySelector('meta[name="theme-color"]');if(tc)tc.setAttribute('content',c);var cs=document.querySelector('meta[name="color-scheme"]');if(cs)cs.setAttribute('content',dark?'dark':'light');var sb=document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]');if(sb)sb.setAttribute('content',dark?'black-translucent':'default');d.style.backgroundColor=c;}catch(e){}})();<\/script>`;
-const FAVICON_URL = "/assets/favicon.ico?v=2";
-const ICON_180 = "/assets/icon-180.png?v=2";
-const ICON_192 = "/assets/icon-192.png?v=2";
-const ICON_512 = "/assets/icon-512.png?v=2";
+const FAVICON_URL = "/assets/favicon.ico?v=" + APP_VERSION;
+const ICON_180 = "/assets/icon-180.png?v=" + APP_VERSION;
+const ICON_192 = "/assets/icon-192.png?v=" + APP_VERSION;
+const ICON_512 = "/assets/icon-512.png?v=" + APP_VERSION;
+const LOGO_URL = "/assets/logo.png?v=" + APP_VERSION;
+const MANIFEST_URL = "/manifest.webmanifest?v=" + APP_VERSION;
 const ASSET_ORIGINS = {
   "/assets/icon-180.png": [
     "https://raw.githubusercontent.com/SunMoonWithYou/minetrakt/main/logo/MineTrakt-logo-192.png",
@@ -610,6 +612,24 @@ async function listAutoSyncUsers(env, ctx) {
   const out = [];
   if (!env || !env.TMDB_CACHE || kvIsDown()) return out;
   const seen = new Set();
+  // Prefer compact registry (1 get) over prefix list + N gets
+  try {
+    const raw = await env.TMDB_CACHE.get(AUTOSYNC_REGISTRY_KEY, {
+      type: "json",
+    });
+    const v = raw && raw.data !== undefined ? raw.data : raw;
+    if (v && Array.isArray(v.users)) {
+      for (const u of v.users) {
+        if (u && u.enabled !== false && u.traktId) {
+          const id = String(u.traktId);
+          if (seen.has(id)) continue;
+          seen.add(id);
+          out.push(u);
+        }
+      }
+    }
+  } catch {}
+  if (out.length) return out;
   try {
     if (typeof env.TMDB_CACHE.list === "function") {
       let cursor;
@@ -635,19 +655,6 @@ async function listAutoSyncUsers(env, ctx) {
   } catch (e) {
     kvMarkDown(e);
   }
-  if (!out.length) {
-    try {
-      const raw = await env.TMDB_CACHE.get(AUTOSYNC_REGISTRY_KEY, {
-        type: "json",
-      });
-      const v = raw && raw.data !== undefined ? raw.data : raw;
-      if (v && Array.isArray(v.users)) {
-        for (const u of v.users) {
-          if (u && u.enabled !== false && u.traktId) out.push(u);
-        }
-      }
-    } catch {}
-  }
   return out.slice(0, AUTOSYNC_MAX_USERS);
 }
 function seasonIsDone(data) {
@@ -663,8 +670,23 @@ function seasonIsDone(data) {
 }
 const seasonTtl = (data) =>
   seasonIsDone(data) ? SEASON_KV_TTL : SEASON_KV_TTL_LIVE;
-let __traktFetchQ = Promise.resolve();
-let __traktFetchLast = 0;
+// Per-user serial queues (isolates tenants; global budget still limits total QPS)
+const __traktFetchQByUser = new Map();
+const __traktFetchLastByUser = new Map();
+const TRAKT_FETCH_Q_MAX_USERS = 256;
+function __traktMicroClearUser(userKey) {
+  const prefix = String(userKey || "__anon__") + "|";
+  try {
+    for (const k of [...__traktMicro.keys()]) {
+      if (typeof k === "string" && k.startsWith(prefix)) __traktMicro.delete(k);
+    }
+  } catch {}
+}
+function __traktMicroClearAll() {
+  try {
+    __traktMicro.clear();
+  } catch {}
+}
 async function fetchT(url, opts = {}, ms = 8000, userKey) {
   const isAuthHost = TRAKT_AUTH_HOST_RE.test(url);
   const isTrakt = TRAKT_HOST_RE.test(url);
@@ -679,20 +701,45 @@ async function fetchT(url, opts = {}, ms = 8000, userKey) {
   };
   // auth.trakt.tv must not share api.trakt.tv serial queue — login would stall under load
   if (!isTrakt || isAuthHost) return doFetch();
-  const run = __traktFetchQ.then(async () => {
-    const wait = Math.max(0, __traktFetchLast + 1000 - Date.now());
+  const uk = userKey != null && userKey !== "" ? String(userKey) : "__anon__";
+  const isWrite = !!(opts && opts.method && opts.method !== "GET");
+  let q = __traktFetchQByUser.get(uk);
+  if (!q) q = Promise.resolve();
+  const run = q.then(async () => {
+    const last = __traktFetchLastByUser.get(uk) || 0;
+    const wait = Math.max(0, last + 1000 - Date.now());
     if (wait > 0) await sleep(Math.min(wait, 20000));
     try {
       const r = await doFetch();
-      if (r && r.ok && opts && opts.method && opts.method !== "GET") {
-        try { __traktMicro.clear(); } catch {}
+      // Only invalidate this user's micro cache on successful writes
+      if (r && r.ok && isWrite) {
+        __traktMicroClearUser(uk);
       }
       return r;
     } finally {
-      __traktFetchLast = Date.now();
+      __traktFetchLastByUser.set(uk, Date.now());
     }
   });
-  __traktFetchQ = run.then(() => {}, () => {});
+  __traktFetchQByUser.set(
+    uk,
+    run.then(
+      () => {},
+      () => {},
+    ),
+  );
+  if (__traktFetchQByUser.size > TRAKT_FETCH_Q_MAX_USERS) {
+    // Drop idle settled queues (keep current uk)
+    for (const [k, p] of [...__traktFetchQByUser.entries()]) {
+      if (k === uk) continue;
+      // best-effort prune: if last activity > 2min
+      const last = __traktFetchLastByUser.get(k) || 0;
+      if (Date.now() - last > 120000) {
+        __traktFetchQByUser.delete(k);
+        __traktFetchLastByUser.delete(k);
+      }
+      if (__traktFetchQByUser.size <= TRAKT_FETCH_Q_MAX_USERS) break;
+    }
+  }
   return run;
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -849,15 +896,26 @@ const __traktCdKvChecked = new Map();
 function kvPutCooldown(key, untilTs) {
   const env = __sharedEnvRef;
   try {
+    const until = Math.floor(Number(untilTs) || 0);
     if (key === TRAKT_CD_KV_GLOBAL) {
-      __traktCdGlobalMem.until = untilTs;
+      __traktCdGlobalMem.until = until;
       __traktCdGlobalMem.checkedAt = Date.now();
     }
     if (!env || !env.TMDB_CACHE || typeof env.TMDB_CACHE.put !== "function")
       return;
-    const ttlSec = Math.ceil((untilTs - Date.now()) / 1000) + 5;
+    const ttlSec = Math.ceil((until - Date.now()) / 1000) + 5;
     if (ttlSec < 5) return;
-    env.TMDB_CACHE.put(key, String(untilTs), {
+    // Skip KV write when until is not meaningfully higher than last written
+    const prev = __kvCdWritten.get(key) || 0;
+    if (until <= prev + 5000) return;
+    __kvCdWritten.set(key, until);
+    if (__kvCdWritten.size > 512) {
+      const now = Date.now();
+      for (const [k, u] of __kvCdWritten) {
+        if (u < now) __kvCdWritten.delete(k);
+      }
+    }
+    env.TMDB_CACHE.put(key, String(until), {
       expirationTtl: Math.min(ttlSec, 3600),
     }).catch(() => {});
   } catch {}
@@ -1297,8 +1355,9 @@ const KV_MISS = Symbol("kv-miss");
 const KV_ERR = Symbol("kv-err");
 const KV_MIN_PUT_TTL = 30;
 const KV_DOWN_COOLDOWN_MS = 30000;
-const LAST_GOOD_MIN_PUT_INTERVAL_MS = 20 * 60 * 1000;
+const LAST_GOOD_MIN_PUT_INTERVAL_MS = 45 * 60 * 1000;
 const __lgSig = new Map();
+const __kvCdWritten = new Map();
 const KV_WRITE_MIN_GAP_MS = 1100;
 const KV_RATE_LIMIT_BACKOFF_MS = 1500;
 const KV_PENDING_WRITE_MAX = 256;
@@ -1409,23 +1468,54 @@ async function kvGetJSON(env, key, memOnly, ctx) {
   if (memOnly) return undefined;
   if (!env.TMDB_CACHE || kvIsDown()) return KV_ERR;
   const kvStat = reqKvStat(ctx);
-  try {
-    const v = await env.TMDB_CACHE.get(key, kvReadOpts(key, env));
-    kvMarkUp();
-    if (kvStat) {
-      kvStat.read++;
-      if (v === null || v === undefined) kvStat.miss++;
-      else kvStat.hit++;
+  let reqCache = null;
+  if (ctx && typeof ctx === "object") {
+    try {
+      if (!ctx.__kvGetCache) ctx.__kvGetCache = new Map();
+      reqCache = ctx.__kvGetCache;
+      if (reqCache.size > 400) {
+        const it = reqCache.keys();
+        for (let i = 0; i < 120; i++) {
+          const k = it.next().value;
+          if (k !== undefined) reqCache.delete(k);
+        }
+      }
+      if (reqCache.has(key)) {
+        if (kvStat) kvStat.dedup++;
+        return await reqCache.get(key);
+      }
+    } catch {
+      reqCache = null;
     }
-    return v === null || v === undefined ? KV_MISS : v;
-  } catch (e) {
-    kvMarkDown(e);
-    if (kvStat) {
-      kvStat.read++;
-      kvStat.err++;
-    }
-    return KV_ERR;
   }
+  const run = (async () => {
+    try {
+      const v = await env.TMDB_CACHE.get(key, kvReadOpts(key, env));
+      kvMarkUp();
+      if (kvStat) {
+        kvStat.read++;
+        if (v === null || v === undefined) kvStat.miss++;
+        else kvStat.hit++;
+      }
+      return v === null || v === undefined ? KV_MISS : v;
+    } catch (e) {
+      kvMarkDown(e);
+      if (kvStat) {
+        kvStat.read++;
+        kvStat.err++;
+      }
+      return KV_ERR;
+    }
+  })();
+  if (reqCache) {
+    reqCache.set(key, run);
+    const v = await run;
+    try {
+      reqCache.set(key, Promise.resolve(v));
+    } catch {}
+    return v;
+  }
+  return run;
 }
 function kvDoPut(env, ctx, key, body, putOpts, attempt) {
   return env.TMDB_CACHE.put(key, JSON.stringify(body), putOpts)
@@ -1606,6 +1696,9 @@ function reqKvStat(ctx) {
       dedup: 0,
       ratelimit: 0,
       throttled: 0,
+      skipLg: 0,
+      skipCd: 0,
+      skipMiss: 0,
     };
   }
   return ctx.__kvStat;
@@ -1634,6 +1727,9 @@ function flushKvStats(request, env, ctx) {
       dedup: s.dedup | 0,
       ratelimit: s.ratelimit | 0,
       throttled: s.throttled | 0,
+      skipLg: s.skipLg | 0,
+      skipCd: s.skipCd | 0,
+      skipMiss: s.skipMiss | 0,
     };
     try {
       console.log(JSON.stringify(line));
@@ -1859,9 +1955,16 @@ async function cachedJSON(
     const now = Date.now();
     const guardKey = "lgput:" + lastGoodKey;
     const sig = __stableStr(data);
-    if (__lgSig.get(guardKey) === sig) return;
+    const st = reqKvStat(ctx);
+    if (__lgSig.get(guardKey) === sig) {
+      if (st) st.skipLg++;
+      return;
+    }
     const last = __kvLastPut.get(guardKey) || 0;
-    if (last && now - last < LAST_GOOD_MIN_PUT_INTERVAL_MS) return;
+    if (last && now - last < LAST_GOOD_MIN_PUT_INTERVAL_MS) {
+      if (st) st.skipLg++;
+      return;
+    }
     __kvLastPut.set(guardKey, now);
     __lgSig.set(guardKey, sig);
     if (__lgSig.size > 512) {
@@ -2087,16 +2190,24 @@ async function cachedJSON(
     if (fb.found) return unwrap ? fb.val : { data: fb.val };
     const coolingNow = userKey ? isTraktRateLimited(userKey) : false;
     if (!fetchFailed && !coolingNow && !memOnly && missTtl >= KV_MIN_PUT_TTL) {
-      kvPutJSON(
-        env,
-        ctx,
-        key,
-        { miss: 1, _ts: Date.now() },
-        missTtl,
-        false,
-        false,
-        MISS_STALE_RETENTION,
-      );
+      // User-state or long miss: write KV. Short static misses: memory only.
+      const writeMissKv = isUserStateKey(key) || missTtl >= 900;
+      if (writeMissKv) {
+        kvPutJSON(
+          env,
+          ctx,
+          key,
+          { miss: 1, _ts: Date.now() },
+          missTtl,
+          false,
+          false,
+          MISS_STALE_RETENTION,
+        );
+      } else {
+        if (memoMap) memoMap.set(key, { payload: KV_MISS, live: false });
+        const stMiss = reqKvStat(ctx);
+        if (stMiss) stMiss.skipMiss++;
+      }
     }
     markSource(null, null);
     return null;
@@ -2105,7 +2216,7 @@ async function cachedJSON(
 const SW_JS_CONTENT = String.raw`const VERSION = "v${APP_VERSION}";
 const RUNTIME_CACHE = "trakt-static-" + VERSION;
 const NAV_CACHE = "trakt-nav-" + VERSION;
-const IMG_CACHE = "trakt-img-v1";
+const IMG_CACHE = "trakt-img-" + VERSION;
 const IMG_MAX_ENTRIES = 260;
 const NAV_TIMEOUT = 2000;
 const LAUNCH_REFRESH_GAP = 20000;
@@ -7893,74 +8004,277 @@ async function handleShowCalendar(request, env, ctx) {
     },
   );
 }
+function __nStat(v) {
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+}
 function __pickLifetimeStats(s) {
   if (!s || typeof s !== "object" || s.__error) return null;
-  if (!(s.movies || s.shows || s.episodes)) return null;
-  return {
-    movies: Number(s.movies && s.movies.watched) || 0,
-    shows: Number(s.shows && s.shows.watched) || 0,
-    episodes: Number(s.episodes && s.episodes.watched) || 0,
-    hours:
-      s.episodes && s.episodes.minutes
-        ? Math.round(Number(s.episodes.minutes) / 60) || 0
-        : 0,
-  };
-}
-async function __loadLifetimeStats(env, ctx, userKey, headers) {
-  const statsKey = CK.stats(userKey);
+  // Flattened cache (from watched fallback or previous pick)
+  if (
+    typeof s.movies === "number" ||
+    typeof s.shows === "number" ||
+    typeof s.episodes === "number" ||
+    typeof s.hours === "number"
+  ) {
+    const movies = __nStat(s.movies);
+    const shows = __nStat(s.shows);
+    const episodes = __nStat(s.episodes);
+    const hours = __nStat(s.hours);
+    if (!(movies || shows || episodes || hours)) return null;
+    return { movies, shows, episodes, hours };
+  }
+  const mov = s.movies && typeof s.movies === "object" ? s.movies : null;
+  const sho = s.shows && typeof s.shows === "object" ? s.shows : null;
+  const eps = s.episodes && typeof s.episodes === "object" ? s.episodes : null;
+  // Nested breakdown (classic Trakt stats)
+  let movies = __nStat(mov && (mov.watched != null ? mov.watched : mov.plays));
+  let shows = __nStat(sho && (sho.watched != null ? sho.watched : sho.plays));
+  let episodes = __nStat(
+    eps && (eps.watched != null ? eps.watched : eps.plays),
+  );
+  let minutes =
+    __nStat(mov && mov.minutes) +
+    __nStat(sho && sho.minutes) +
+    __nStat(eps && eps.minutes);
+  // Newer Trakt fields: root totals often populated when nested watched is 0
+  const totalMinutes = __nStat(s.total_minutes);
+  const totalPlays = __nStat(s.total_plays);
+  if (totalMinutes > minutes) minutes = totalMinutes;
+  // progress may carry aggregate minutes / plays on some accounts
   try {
-    const hit = memCacheGet(__summaryMem, statsKey);
-    const p = __pickLifetimeStats(hit);
-    if (p) return p;
-  } catch {}
-  try {
-    if (env && env.TMDB_CACHE && !kvIsDown()) {
-      const st = reqKvStat(ctx);
-      const raw = await env.TMDB_CACHE.get(statsKey, { type: "json" });
-      kvMarkUp();
-      if (st) {
-        st.read++;
-        if (raw == null) st.miss++;
-        else st.hit++;
-      }
-      if (raw && !raw.miss) {
-        const v = raw.data !== undefined ? raw.data : raw;
-        const p = __pickLifetimeStats(v);
-        if (p) return p;
-      }
-      const lg = await env.TMDB_CACHE.get(CK.lastGood.stats(userKey), { type: "json" });
-      if (st) {
-        st.read++;
-        if (lg == null) st.miss++;
-        else st.hit++;
-      }
-      if (lg && !lg.miss) {
-        const v = lg.data !== undefined ? lg.data : lg;
-        const p = __pickLifetimeStats(v);
-        if (p) return p;
-      }
+    const prog = s.progress;
+    if (prog && typeof prog === "object") {
+      const pm = __nStat(prog.minutes || prog.total_minutes || prog.watched_minutes);
+      if (pm > minutes) minutes = pm;
     }
   } catch {}
-  if (isTraktRateLimited(userKey)) return null; // 限流：不写错误对象，交给 lastGood/SWR
+  let hours = minutes > 0 ? Math.round(minutes / 60) : __nStat(s.hours);
+  // If nested counts are all 0 but root totals exist, surface plays as episodes proxy
+  // so UI is not blank; watched-list fallback can refine movies/shows later.
+  if (!(movies || shows || episodes) && (totalPlays > 0 || hours > 0)) {
+    episodes = totalPlays > 0 ? totalPlays : episodes;
+  }
+  if (!(mov || sho || eps || totalMinutes || totalPlays || hours)) return null;
+  return { movies, shows, episodes, hours };
+}
+function __lifetimeIsEmpty(p) {
+  return !p || !(p.movies || p.shows || p.episodes || p.hours);
+}
+async function __fetchLifetimeStatsLive(headers, userKey) {
   try {
     const s = await traktFetch(`${TRAKT_API}/users/me/stats`, headers, {
-      retries: 1,
-      timeout: 8000,
+      retries: 2,
+      timeout: 10000,
       userKey,
+      urgent: true,
     });
-    if (s && !s.__error) {
-      const p = __pickLifetimeStats(s);
-      if (p) {
-        try {
-          kvPutJSON(env, ctx, statsKey, { data: s, _ts: Date.now() }, STATS_KV_TTL, false);
-          kvPutJSON(env, ctx, CK.lastGood.stats(userKey), { data: s, _ts: Date.now() }, LAST_GOOD_KV_TTL, false);
-          memCacheSet(__summaryMem, statsKey, s, 240);
-        } catch {}
-        return p;
+    if (!s || s.__error) return { raw: null, picked: null, err: s && s.__error };
+    const p = __pickLifetimeStats(s);
+    let debug = null;
+    try {
+      debug = {
+        topKeys: Object.keys(s).slice(0, 16),
+        movKeys: s.movies && typeof s.movies === "object" ? Object.keys(s.movies).slice(0, 12) : typeof s.movies,
+        shoKeys: s.shows && typeof s.shows === "object" ? Object.keys(s.shows).slice(0, 12) : typeof s.shows,
+        epKeys: s.episodes && typeof s.episodes === "object" ? Object.keys(s.episodes).slice(0, 12) : typeof s.episodes,
+        movWatched: s.movies && s.movies.watched,
+        movPlays: s.movies && s.movies.plays,
+        movMinutes: s.movies && s.movies.minutes,
+        epWatched: s.episodes && s.episodes.watched,
+        epPlays: s.episodes && s.episodes.plays,
+        epMinutes: s.episodes && s.episodes.minutes,
+        total_minutes: s.total_minutes,
+        total_plays: s.total_plays,
+        progress: s.progress && typeof s.progress === "object" ? Object.keys(s.progress).slice(0, 12) : s.progress,
+      };
+    } catch {}
+    return { raw: s, picked: p, err: null, debug };
+  } catch (e) {
+    return { raw: null, picked: null, err: String(e && e.message ? e.message : e) };
+  }
+}
+/** Fallback when /users/me/stats is empty: count sync/watched lists */
+async function __lifetimeFromWatched(headers, userKey) {
+  try {
+    let movies = await traktGet(
+      `${TRAKT_API}/sync/watched/movies`,
+      headers,
+      1,
+      userKey,
+      { urgent: true },
+    );
+    let shows = await traktGet(
+      `${TRAKT_API}/sync/watched/shows`,
+      headers,
+      1,
+      userKey,
+      { urgent: true },
+    );
+    let movieArr = Array.isArray(movies) && !movies.__error ? movies : [];
+    let showArr = Array.isArray(shows) && !shows.__error ? shows : [];
+    // Alternate endpoint if sync watched is empty (same data, different path)
+    if (!movieArr.length && !showArr.length) {
+      movies = await traktGet(
+        `${TRAKT_API}/users/me/watched/movies`,
+        headers,
+        1,
+        userKey,
+        { urgent: true },
+      );
+      shows = await traktGet(
+        `${TRAKT_API}/users/me/watched/shows`,
+        headers,
+        1,
+        userKey,
+        { urgent: true },
+      );
+      movieArr = Array.isArray(movies) && !movies.__error ? movies : [];
+      showArr = Array.isArray(shows) && !shows.__error ? shows : [];
+    }
+    if (!movieArr.length && !showArr.length) {
+      if ((movies && movies.__error) || (shows && shows.__error)) return null;
+      return null;
+    }
+    let episodes = 0;
+    for (const s of showArr) {
+      if (!s) continue;
+      if (Array.isArray(s.seasons)) {
+        for (const season of s.seasons) {
+          if (!season || !Array.isArray(season.episodes)) continue;
+          for (const ep of season.episodes) {
+            if (!ep) continue;
+            if (ep.last_watched_at || (Number(ep.plays) || 0) > 0) episodes += 1;
+          }
+        }
+      } else {
+        const p = Number(s.plays);
+        if (Number.isFinite(p) && p > 0) episodes += Math.floor(p);
       }
     }
-  } catch {}
-  return null;
+    return {
+      movies: movieArr.length,
+      shows: showArr.length,
+      episodes,
+      hours: 0,
+      __source: "watched",
+    };
+  } catch {
+    return null;
+  }
+}
+function __stripLifetimeMeta(p) {
+  if (!p || typeof p !== "object") return p;
+  const out = {
+    movies: Number(p.movies) || 0,
+    shows: Number(p.shows) || 0,
+    episodes: Number(p.episodes) || 0,
+    hours: Number(p.hours) || 0,
+  };
+  if (p.__source) out.__source = p.__source;
+  if (p.__debug) out.__debug = p.__debug;
+  return out;
+}
+async function __loadLifetimeStats(env, ctx, userKey, headers, opts = {}) {
+  const forceLive = !!(opts && opts.forceLive);
+  const wantDebug = !!(opts && opts.debug);
+  const statsKey = CK.stats(userKey);
+  let cachedPick = null;
+  if (!forceLive) {
+    try {
+      const hit = memCacheGet(__summaryMem, statsKey);
+      const p = __pickLifetimeStats(hit);
+      if (p && !__lifetimeIsEmpty(p)) return __stripLifetimeMeta(p);
+      if (p) cachedPick = p;
+    } catch {}
+    try {
+      if (env && env.TMDB_CACHE && !kvIsDown()) {
+        const st = reqKvStat(ctx);
+        const raw = await env.TMDB_CACHE.get(statsKey, { type: "json" });
+        kvMarkUp();
+        if (st) {
+          st.read++;
+          if (raw == null) st.miss++;
+          else st.hit++;
+        }
+        if (raw && !raw.miss) {
+          const v = raw.data !== undefined ? raw.data : raw;
+          // Skip poisoned all-zero stats cache
+          const p = __pickLifetimeStats(v);
+          if (p && !__lifetimeIsEmpty(p)) return __stripLifetimeMeta(p);
+          if (p) cachedPick = p;
+        }
+        const lg = await env.TMDB_CACHE.get(CK.lastGood.stats(userKey), {
+          type: "json",
+        });
+        if (st) {
+          st.read++;
+          if (lg == null) st.miss++;
+          else st.hit++;
+        }
+        if (lg && !lg.miss) {
+          const v = lg.data !== undefined ? lg.data : lg;
+          const p = __pickLifetimeStats(v);
+          if (p && !__lifetimeIsEmpty(p)) return __stripLifetimeMeta(p);
+          if (p) cachedPick = p;
+        }
+      }
+    } catch {}
+  }
+  if (isTraktRateLimited(userKey) && !forceLive) {
+    return __stripLifetimeMeta(cachedPick);
+  }
+  const live = await __fetchLifetimeStatsLive(headers, userKey);
+  if (live.picked && !__lifetimeIsEmpty(live.picked)) {
+    try {
+      if (live.raw) {
+        kvPutJSON(
+          env,
+          ctx,
+          statsKey,
+          { data: live.raw, _ts: Date.now() },
+          STATS_KV_TTL,
+          false,
+        );
+        kvPutJSON(
+          env,
+          ctx,
+          CK.lastGood.stats(userKey),
+          { data: live.raw, _ts: Date.now() },
+          LAST_GOOD_KV_TTL,
+          false,
+        );
+        memCacheSet(__summaryMem, statsKey, live.raw, 240);
+      }
+    } catch {}
+    const out = __stripLifetimeMeta(live.picked);
+    out.__source = "stats";
+    return out;
+  }
+  // /users/me/stats empty or failed → watched-list fallback
+  if (!isTraktRateLimited(userKey)) {
+    const fromWatched = await __lifetimeFromWatched(headers, userKey);
+    if (fromWatched && !__lifetimeIsEmpty(fromWatched)) {
+      try {
+        memCacheSet(__summaryMem, statsKey, fromWatched, 120);
+        kvPutJSON(
+          env,
+          ctx,
+          statsKey,
+          { data: fromWatched, _ts: Date.now(), __source: "watched" },
+          Math.min(STATS_KV_TTL, 86400),
+          false,
+        );
+      } catch {}
+      return __stripLifetimeMeta(fromWatched);
+    }
+  }
+  const fallback = live.picked || cachedPick;
+  const out = __stripLifetimeMeta(fallback);
+  if (out && wantDebug && live.debug) out.__debug = live.debug;
+  if (out && live.err) out.__err = String(live.err).slice(0, 80);
+  if (out && live.debug && __lifetimeIsEmpty(out)) out.__debug = live.debug;
+  return out;
 }
 async function handleSummary(request, env, ctx) {
   const A = await authed(request, env, ctx, { strict: true });
@@ -8022,7 +8336,21 @@ async function handleSummary(request, env, ctx) {
     });
   }
   try {
-    data.lifetime = await __loadLifetimeStats(env, ctx, userKey, headers);
+    let life = await __loadLifetimeStats(env, ctx, userKey, headers);
+    // Month/year summary has activity but lifetime is empty → force one live stats pull
+    const hasPeriod =
+      (Number(data.movies) || 0) +
+        (Number(data.shows) || 0) +
+        (Number(data.episodes) || 0) +
+        (Number(data.hours) || 0) >
+      0;
+    if (hasPeriod && __lifetimeIsEmpty(life)) {
+      life = await __loadLifetimeStats(env, ctx, userKey, headers, {
+        forceLive: true,
+        debug: true,
+      });
+    }
+    data.lifetime = life;
   } catch {}
   memCacheSet(__summaryMem, cacheKey, data, 240);
   return authJson(auth, needsCookieUpdate, data);
@@ -10787,22 +11115,30 @@ function renderHomeSkeleton(initialDetail, profileHint) {
     <div class="me-section" data-melist="progress"><div class="me-section-head"><h2 class="me-section-title">进度</h2><button class="me-more-btn" type="button" data-goto="progress"><span>查看更多</span><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></button></div><div class="h-scroll-wrap"><div class="h-scroll me-hscroll" id="me-list-progress"><div class="me-list-sk"><span></span><span></span><span></span><span></span><span></span><span></span></div></div></div></div>
     <div class="me-section" data-melist="history"><div class="me-section-head"><h2 class="me-section-title">历史</h2><button class="me-more-btn" type="button" data-goto="history"><span>查看更多</span><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></button></div><div class="h-scroll-wrap"><div class="h-scroll me-hscroll" id="me-list-history"><div class="me-list-sk"><span></span><span></span><span></span><span></span><span></span><span></span></div></div></div></div>
   </div>
-  <div class="me-settings-card">
-    <div class="me-settings-head">播放器</div>
-    <div class="me-settings-desc">点击海报播放时跳转的 App，可随时切换</div>
-    <div class="player-pref" id="player-pref" role="radiogroup" aria-label="播放器">
-      <button type="button" class="player-opt" data-player="infuse" role="radio" aria-checked="false">
-        <span class="player-opt-name">Infuse</span>
-        <span class="player-opt-check" aria-hidden="true"></span>
-      </button>
-      <button type="button" class="player-opt" data-player="libra" role="radio" aria-checked="false">
-        <span class="player-opt-name">Libra</span>
-        <span class="player-opt-check" aria-hidden="true"></span>
-      </button>
-      <button type="button" class="player-opt" data-player="eplayerx" role="radio" aria-checked="false">
-        <span class="player-opt-name">EplayerX</span>
-        <span class="player-opt-check" aria-hidden="true"></span>
-      </button>
+  <div class="me-settings-card is-collapsed" id="me-player-card">
+    <button type="button" class="me-settings-toggle" id="me-player-toggle" aria-expanded="false" aria-controls="me-player-body">
+      <span class="me-settings-toggle-main">
+        <span class="me-settings-head">播放器</span>
+        <span class="me-settings-cur" id="me-player-cur">Infuse</span>
+      </span>
+      <svg class="me-settings-chev" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+    </button>
+    <div class="me-settings-body" id="me-player-body" hidden>
+      <div class="me-settings-desc">点击海报播放时跳转的 App，可随时切换</div>
+      <div class="player-pref" id="player-pref" role="radiogroup" aria-label="播放器">
+        <button type="button" class="player-opt" data-player="infuse" role="radio" aria-checked="false">
+          <span class="player-opt-name">Infuse</span>
+          <span class="player-opt-check" aria-hidden="true"></span>
+        </button>
+        <button type="button" class="player-opt" data-player="libra" role="radio" aria-checked="false">
+          <span class="player-opt-name">Libra</span>
+          <span class="player-opt-check" aria-hidden="true"></span>
+        </button>
+        <button type="button" class="player-opt" data-player="eplayerx" role="radio" aria-checked="false">
+          <span class="player-opt-name">EplayerX</span>
+          <span class="player-opt-check" aria-hidden="true"></span>
+        </button>
+      </div>
     </div>
   </div>
   </div>
@@ -10870,6 +11206,34 @@ async function handleDetailExtras(request, env, ctx) {
       } catch {}
     }
   }
+  let collectionHtml = "";
+  try {
+    if (isMovie && tmdbFull && tmdbFull.belongs_to_collection) {
+      const colMeta = tmdbFull.belongs_to_collection;
+      const colId = colMeta && colMeta.id != null ? Number(colMeta.id) : NaN;
+      if (Number.isFinite(colId) && colId > 0 && env.TMDB_API_KEY) {
+        let movieCollection = await tmdbDetailCached(
+          `/collection/${colId}`,
+          env,
+          ctx,
+        );
+        if (
+          movieCollection &&
+          typeof movieCollection === "object" &&
+          !movieCollection.__error &&
+          Array.isArray(movieCollection.parts) &&
+          movieCollection.parts.length >= 2
+        ) {
+          if (!movieCollection.name && colMeta.name) {
+            movieCollection = Object.assign({}, movieCollection, {
+              name: colMeta.name,
+            });
+          }
+          collectionHtml = renderMovieCollectionHtml(movieCollection, tmdbFull) || "";
+        }
+      }
+    }
+  } catch {}
   const cast = (
     tmdbFull && tmdbFull.credits && Array.isArray(tmdbFull.credits.cast)
       ? tmdbFull.credits.cast
@@ -11180,6 +11544,7 @@ async function handleDetailExtras(request, env, ctx) {
       recsHtml,
       ratingsHtml,
       trailersHtml,
+      collectionHtml,
       traktStatusHtml,
       traktActionsHtml,
     }),
@@ -12075,52 +12440,15 @@ async function handleApiDetail(request, env, ctx) {
         : Promise.resolve(null),
     ]);
     __seg.watched = Date.now() - __w0;
-    // TMDB + collection in parallel with user progress/history/playback
-    const tmdbWithCollectionP = Promise.resolve(tmdbBasicP).then(
-      async (tmdbBasic) => {
-        let movieCollection = null;
-        try {
-          const colMeta =
-            type === "movie" && tmdbBasic && tmdbBasic.belongs_to_collection
-              ? tmdbBasic.belongs_to_collection
-              : null;
-          const colId =
-            colMeta && colMeta.id != null ? Number(colMeta.id) : NaN;
-          if (Number.isFinite(colId) && colId > 0 && env.TMDB_API_KEY) {
-            movieCollection = await tmdbDetailCached(
-              `/collection/${colId}`,
-              env,
-              ctx,
-            );
-            if (
-              !movieCollection ||
-              typeof movieCollection !== "object" ||
-              movieCollection.__error ||
-              !Array.isArray(movieCollection.parts) ||
-              movieCollection.parts.length < 2
-            ) {
-              movieCollection = null;
-            } else if (!movieCollection.name && colMeta && colMeta.name) {
-              movieCollection = Object.assign({}, movieCollection, {
-                name: colMeta.name,
-              });
-            }
-          }
-        } catch (e) {
-          movieCollection = null;
-        }
-        return { tmdbBasic, movieCollection };
-      },
-    );
-    const [tmdbPack, userProgressRaw, movieHistory, pausedList] =
+    // Collection is deferred via /api/detail-extras (keeps detail TTFB lower)
+    const [tmdbBasic, userProgressRaw, movieHistory, pausedList] =
       await Promise.all([
-        tmdbWithCollectionP,
+        tmdbBasicP,
         userProgressP,
         movieHistoryP,
         pausedListP,
       ]);
-    const tmdbBasic = tmdbPack && tmdbPack.tmdbBasic;
-    const movieCollection = (tmdbPack && tmdbPack.movieCollection) || null;
+    const movieCollection = null;
     __seg.core = Date.now() - __t0;
     const __pt = traktProgressTotals(userProgressRaw);
     const userProgress =
@@ -14283,6 +14611,19 @@ function renderDetailFragment(d) {
   }
   if (isMovie && !seasonsHtml && collection) {
     seasonsHtml = renderMovieCollectionHtml(collection, tmdb);
+  } else if (
+    isMovie &&
+    !seasonsHtml &&
+    deferExtras &&
+    tmdb &&
+    tmdb.belongs_to_collection &&
+    tmdb.belongs_to_collection.id
+  ) {
+    seasonsHtml =
+      `<section class="d-section collection-section collection-block" data-defer-parent="collection">` +
+      `<h2 class="d-section-title">系列</h2>` +
+      `<div class="season-body" data-defer-section="collection"><div class="pane-loading has-sk" style="padding:12px 0">${skeletonHtml(4, true)}</div></div>` +
+      `</section>`;
   }
 
   const rootAttrs = ` data-tmdb-id="${esc(String((tmdb && tmdb.id) || ""))}" data-imdb-id="${esc(String(finalImdbId || ""))}" data-trakt-id="${esc(String(traktId || ""))}" data-douban-query="${esc(doubanQuery)}"`;
@@ -15010,7 +15351,7 @@ async function handleProgress(request, env, ctx) {
 }
 function renderLoginPage(posters) {
   return pageShell(
-    `<div class="login-wrap"><a class="login-brand" href="/" aria-label="MineTrakt"><img src="/assets/logo.png" alt=""><span>MineTrakt</span></a><div class="login-bg"></div><div class="login-posters">${(() => {
+    `<div class="login-wrap"><a class="login-brand" href="/" aria-label="MineTrakt"><img src="${LOGO_URL}" alt=""><span>MineTrakt</span></a><div class="login-bg"></div><div class="login-posters">${(() => {
   const ps = (posters || []).filter(Boolean);
   const COLS = 10, PER = 6;
   const cols = [];
@@ -15226,7 +15567,7 @@ document.addEventListener('click',function(e){
   );
 }
 function commonHeadMeta() {
-  return `<meta charset="utf-8">${THEME_BOOT_SCRIPT}<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,maximum-scale=1,user-scalable=no"><meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate"><meta http-equiv="Pragma" content="no-cache"><meta name="color-scheme" content="dark light"><meta name="theme-color" content="${THEME_COLOR}"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"><meta name="apple-mobile-web-app-title" content="${APP_NAME}"><meta name="mobile-web-app-capable" content="yes"><meta name="format-detection" content="telephone=no"><title>${APP_NAME}</title><link rel="icon" href="${FAVICON_URL}" type="image/x-icon"><link rel="apple-touch-icon" href="${ICON_180}" sizes="180x180"><link rel="apple-touch-icon" href="${ICON_192}" sizes="192x192"><link rel="apple-touch-icon" href="${ICON_512}" sizes="512x512"><link rel="manifest" href="/manifest.webmanifest">`;
+  return `<meta charset="utf-8">${THEME_BOOT_SCRIPT}<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,maximum-scale=1,user-scalable=no"><meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate"><meta http-equiv="Pragma" content="no-cache"><meta name="color-scheme" content="dark light"><meta name="theme-color" content="${THEME_COLOR}"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"><meta name="apple-mobile-web-app-title" content="${APP_NAME}"><meta name="mobile-web-app-capable" content="yes"><meta name="format-detection" content="telephone=no"><title>${APP_NAME}</title><link rel="icon" href="${FAVICON_URL}" type="image/x-icon"><link rel="apple-touch-icon" href="${ICON_180}" sizes="180x180"><link rel="apple-touch-icon" href="${ICON_192}" sizes="192x192"><link rel="apple-touch-icon" href="${ICON_512}" sizes="512x512"><link rel="manifest" href="${MANIFEST_URL}">`;
 }
 function pageHeadEarly() {
   return `<!DOCTYPE html><html lang="zh-CN"><head>${commonHeadMeta()}<link rel="preload" as="script" href="/app.js?v=${appJsVer()}" fetchpriority="high"><link rel="preload" href="/app.css?v=${APP_CSS_VERSION}" as="style" fetchpriority="high"><link rel="stylesheet" href="/app.css?v=${APP_CSS_VERSION}"><style>${splashCriticalCss()}</style><style>${INLINE_CRITICAL_CSS}</style></head><body style="margin:0;min-height:100vh;min-height:100dvh">`;
@@ -15750,12 +16091,35 @@ function __paintPlayerPref(){
   try{
     var cur=__getPlayerPref();
     var wrap=document.getElementById('player-pref');
-    if(!wrap)return;
-    var btns=wrap.querySelectorAll('.player-opt');
-    for(var i=0;i<btns.length;i++){
-      var on=btns[i].getAttribute('data-player')===cur;
-      btns[i].setAttribute('aria-pressed',on?'true':'false');
-      btns[i].setAttribute('aria-checked',on?'true':'false');
+    if(wrap){
+      var btns=wrap.querySelectorAll('.player-opt');
+      for(var i=0;i<btns.length;i++){
+        var on=btns[i].getAttribute('data-player')===cur;
+        btns[i].setAttribute('aria-pressed',on?'true':'false');
+        btns[i].setAttribute('aria-checked',on?'true':'false');
+      }
+    }
+    var curEl=document.getElementById('me-player-cur');
+    if(curEl)curEl.textContent=__playerDisplayName(cur);
+  }catch(e){}
+}
+function __togglePlayerPrefCard(forceOpen){
+  try{
+    var card=document.getElementById('me-player-card');
+    var body=document.getElementById('me-player-body');
+    var btn=document.getElementById('me-player-toggle');
+    if(!card||!body||!btn)return;
+    var open;
+    if(typeof forceOpen==='boolean') open=forceOpen;
+    else open=card.classList.contains('is-collapsed');
+    if(open){
+      card.classList.remove('is-collapsed');
+      body.hidden=false;
+      btn.setAttribute('aria-expanded','true');
+    }else{
+      card.classList.add('is-collapsed');
+      body.hidden=true;
+      btn.setAttribute('aria-expanded','false');
     }
   }catch(e){}
 }
@@ -15845,6 +16209,11 @@ document.addEventListener('click',function(e){
   try{
     var t=e.target;
     if(!t||!t.closest)return;
+    var tog=t.closest('#me-player-toggle');
+    if(tog){
+      __togglePlayerPrefCard();
+      return;
+    }
     var prefBtn=t.closest('#player-pref .player-opt');
     if(prefBtn){
       var p=prefBtn.getAttribute('data-player');
@@ -16354,6 +16723,18 @@ window.__fetchPartForTab = __fetchPartForTab;
         if(!d)return false;
         // 月度拉取失败时服务端仍可能从 KV 带回 lifetime，不能因 d.error 整卡丢弃
         var life=d.lifetime||{};
+        var monthTotal=(Number(d.movies)||0)+(Number(d.shows)||0)+(Number(d.episodes)||0)+(Number(d.hours)||0);
+        var lifeTotal=(Number(life.movies)||0)+(Number(life.shows)||0)+(Number(life.episodes)||0)+(Number(life.hours)||0);
+        // One automatic force retry when period has data but lifetime is empty
+        if(!force&&monthTotal>0&&lifeTotal===0&&!window.__meStatsLifeRetried){
+          window.__meStatsLifeRetried=true;
+          try{
+            var r2=await fetch('/api/summary?period=month&force=1',{credentials:'same-origin',cache:'no-store'});
+            var d2=null;
+            try{d2=await r2.json();}catch(e){d2=null;}
+            if(d2){d=d2;life=d2.lifetime||{};}
+          }catch(e){}
+        }
         var map={
           'month.movies':d.movies,'month.shows':d.shows,
           'month.uniqueEpisodes':d.uniqueEpisodes!=null?d.uniqueEpisodes:d.episodes,
@@ -17794,7 +18175,7 @@ async function loadDoubanHomeTabs(){return window.__boardDouban.loadTabs();}
   window.__reloadDoubanSections=start;
 })();
 window.__detailHtmlCache=window.__detailHtmlCache||new Map();
-function __detailCacheKey(type,id){return '26.12.23.3.3:'+String(type)+'/'+String(id);}
+function __detailCacheKey(type,id){return '26.12.27.1.0:'+String(type)+'/'+String(id);}
 function __getDetailCached(type,id){try{var k=__detailCacheKey(type,id),v=window.__detailHtmlCache.get(k);if(v&&(Date.now()-v.t)<120000&&typeof v.h==='string'&&v.h)return v.h;window.__detailHtmlCache.delete(k);}catch(e){}return null;}
 function __putDetailCached(type,id,html){try{if(typeof html==='string'&&html)window.__detailHtmlCache.set(__detailCacheKey(type,id),{h:html,t:Date.now()});}catch(e){}}
 function __clearDetailCache(){try{window.__detailHtmlCache.clear();}catch(e){}}
@@ -17911,7 +18292,7 @@ function __skSummary(){
     +'</div>';
 }
 window.__retryDetail=function(){if(window.__traktCoolingUntil&&Date.now()<window.__traktCoolingUntil){var left=Math.ceil((window.__traktCoolingUntil-Date.now())/1000);if(window.__toast)window.__toast('Trakt 冷却中，约 '+left+' 秒后再试',{type:'warn',duration:2500});return;}if(window.__lastDetailType&&window.__lastDetailId)openDetail(window.__lastDetailType,window.__lastDetailId,false);};
-function __detailDeferLoad(type,jump){var wrap=document.getElementById('modal-body');if(!wrap)return;var root=wrap.querySelector('.detail-wrap')||wrap;var tmdbId=root.dataset.tmdbId||'';var imdbId=root.dataset.imdbId||'';try{var colCur=wrap.querySelector('.collection-block .ep-card.current-ep');if(colCur){setTimeout(function(){try{colCur.scrollIntoView({behavior:'smooth',inline:'center',block:'nearest'});}catch(e){try{colCur.scrollIntoView();}catch(e2){}}},60);}}catch(e){}var block=wrap.querySelector('.seasons-block:not(.collection-block)');if(!block){var allBlocks=wrap.querySelectorAll('.seasons-block');for(var bi=0;bi<allBlocks.length;bi++){if(!allBlocks[bi].classList.contains('collection-block')){block=allBlocks[bi];break;}}}if(block){var body0=block.querySelector('.season-body');var firstOpt=block.querySelector('.season-pick-opt');var targetOpt=firstOpt;if(jump&&jump.season!=null){var jOpt=block.querySelector('.season-pick-opt[data-season="'+String(Number(jump.season))+'"]');if(jOpt)targetOpt=jOpt;}var afterLoad=null;if(jump&&jump.episode!=null){afterLoad=function(body){try{var card=body&&body.querySelector('.ep-card[data-num="'+String(Number(jump.episode))+'"]');if(!card)return;var olds=body.querySelectorAll('.ep-card.current-ep');for(var oi=0;oi<olds.length;oi++)olds[oi].classList.remove('current-ep');card.classList.add('current-ep');try{card.scrollIntoView({behavior:'smooth',inline:'center',block:'nearest'});}catch(err){if(card.scrollIntoView)card.scrollIntoView();}}catch(err){}};}if(body0&&!body0.dataset.loaded&&!body0.dataset.loading&&targetOpt){var allOpts=block.querySelectorAll('.season-pick-opt');for(var oi=0;oi<allOpts.length;oi++)allOpts[oi].classList.remove('on');targetOpt.classList.add('on');var curEl=block.querySelector('.season-pick-cur');var nameEl0=targetOpt.querySelector('.season-pick-name');if(curEl&&nameEl0)curEl.textContent=nameEl0.textContent;__loadSeasonEps(block,targetOpt.dataset.season,targetOpt.dataset.epTotal,false,afterLoad);}else if(afterLoad&&body0&&body0.dataset.loaded){afterLoad(body0);}}var placeholders=wrap.querySelectorAll('[data-defer-section]');var __traktSlot=wrap.querySelector('[data-trakt-slot]');if(!placeholders.length&&!__traktSlot)return;var url='/api/detail-extras?type='+encodeURIComponent(type)+'&tmdb='+encodeURIComponent(tmdbId)+'&imdb='+encodeURIComponent(imdbId)+'&trakt='+encodeURIComponent(root.dataset.traktId||'');fetch(url,{credentials:'same-origin'}).then(function(r){return r.ok?r.json():null;}).then(function(data){if(!data)return;placeholders.forEach(function(el){var section=el.dataset.deferSection;var html=data[section+'Html']||'';if(section==='ratings'){if(html)el.innerHTML=html;else el.remove();return;}var parent=el.closest('.d-section')||el;if(!html){if(section==='trailers'){el.innerHTML='<p class="person-sub" style="padding:8px 0;color:var(--text-mute,#71717a);font-size:.85rem">暂无预告片</p>';el.removeAttribute('data-defer-section');}else{parent.style.display='none';}return;}el.innerHTML=html;el.removeAttribute('data-defer-section');});var __ts=wrap.querySelector('[data-trakt-slot=\"status\"]');if(__ts)__ts.outerHTML=data.traktStatusHtml||'<div class=\"d-status\"><div class=\"d-status-icon\">○</div><div class=\"d-status-body\"><div class=\"d-status-title\">未观看</div><div class=\"d-status-sub\">还没有在 Trakt 上标记</div></div>';var __ta=wrap.querySelector('[data-trakt-slot=\"actions\"]');if(__ta){if(data.traktActionsHtml)__ta.outerHTML=data.traktActionsHtml;else __ta.removeAttribute('data-trakt-slot');}if(window.__scheduleEnrich)window.__scheduleEnrich();}).catch(function(){placeholders.forEach(function(el){if(el.dataset.deferSection==='ratings'){el.remove();return;}var parent=el.closest('.d-section')||el;parent.style.display='none';});var __tsx=wrap.querySelector('[data-trakt-slot=\"status\"]');if(__tsx){__tsx.innerHTML='<div class="d-status"><div class="d-status-icon">○</div><div class="d-status-body"><div class="d-status-title">未观看</div><div class="d-status-sub">还没有在 Trakt 上标记</div></div></div>';__tsx.removeAttribute('data-trakt-slot');}});};
+function __detailDeferLoad(type,jump){var wrap=document.getElementById('modal-body');if(!wrap)return;var root=wrap.querySelector('.detail-wrap')||wrap;var tmdbId=root.dataset.tmdbId||'';var imdbId=root.dataset.imdbId||'';try{var colCur=wrap.querySelector('.collection-block .ep-card.current-ep');if(colCur){setTimeout(function(){try{colCur.scrollIntoView({behavior:'smooth',inline:'center',block:'nearest'});}catch(e){try{colCur.scrollIntoView();}catch(e2){}}},60);}}catch(e){}var block=wrap.querySelector('.seasons-block:not(.collection-block)');if(!block){var allBlocks=wrap.querySelectorAll('.seasons-block');for(var bi=0;bi<allBlocks.length;bi++){if(!allBlocks[bi].classList.contains('collection-block')){block=allBlocks[bi];break;}}}if(block){var body0=block.querySelector('.season-body');var firstOpt=block.querySelector('.season-pick-opt');var targetOpt=firstOpt;if(jump&&jump.season!=null){var jOpt=block.querySelector('.season-pick-opt[data-season="'+String(Number(jump.season))+'"]');if(jOpt)targetOpt=jOpt;}var afterLoad=null;if(jump&&jump.episode!=null){afterLoad=function(body){try{var card=body&&body.querySelector('.ep-card[data-num="'+String(Number(jump.episode))+'"]');if(!card)return;var olds=body.querySelectorAll('.ep-card.current-ep');for(var oi=0;oi<olds.length;oi++)olds[oi].classList.remove('current-ep');card.classList.add('current-ep');try{card.scrollIntoView({behavior:'smooth',inline:'center',block:'nearest'});}catch(err){if(card.scrollIntoView)card.scrollIntoView();}}catch(err){}};}if(body0&&!body0.dataset.loaded&&!body0.dataset.loading&&targetOpt){var allOpts=block.querySelectorAll('.season-pick-opt');for(var oi=0;oi<allOpts.length;oi++)allOpts[oi].classList.remove('on');targetOpt.classList.add('on');var curEl=block.querySelector('.season-pick-cur');var nameEl0=targetOpt.querySelector('.season-pick-name');if(curEl&&nameEl0)curEl.textContent=nameEl0.textContent;__loadSeasonEps(block,targetOpt.dataset.season,targetOpt.dataset.epTotal,false,afterLoad);}else if(afterLoad&&body0&&body0.dataset.loaded){afterLoad(body0);}}var placeholders=wrap.querySelectorAll('[data-defer-section]');var __traktSlot=wrap.querySelector('[data-trakt-slot]');if(!placeholders.length&&!__traktSlot)return;var url='/api/detail-extras?type='+encodeURIComponent(type)+'&tmdb='+encodeURIComponent(tmdbId)+'&imdb='+encodeURIComponent(imdbId)+'&trakt='+encodeURIComponent(root.dataset.traktId||'');fetch(url,{credentials:'same-origin'}).then(function(r){return r.ok?r.json():null;}).then(function(data){if(!data)return;placeholders.forEach(function(el){var section=el.dataset.deferSection;var html=data[section+'Html']||'';if(section==='ratings'){if(html)el.innerHTML=html;else el.remove();return;}var parent=el.closest('.d-section')||el;if(!html){if(section==='trailers'){el.innerHTML='<p class="person-sub" style="padding:8px 0;color:var(--text-mute,#71717a);font-size:.85rem">暂无预告片</p>';el.removeAttribute('data-defer-section');}else{parent.style.display='none';}return;}if(section==='collection'){var colParent=el.closest('.collection-block')||el.closest('.collection-section')||el;try{colParent.outerHTML=html;}catch(e){el.innerHTML=html;}try{var colCur=wrap.querySelector('.collection-block .ep-card.current-ep');if(colCur){setTimeout(function(){try{colCur.scrollIntoView({behavior:'smooth',inline:'center',block:'nearest'});}catch(e2){try{colCur.scrollIntoView();}catch(e3){}}},40);}}catch(e){}return;}el.innerHTML=html;el.removeAttribute('data-defer-section');});var __ts=wrap.querySelector('[data-trakt-slot=\"status\"]');if(__ts)__ts.outerHTML=data.traktStatusHtml||'<div class=\"d-status\"><div class=\"d-status-icon\">○</div><div class=\"d-status-body\"><div class=\"d-status-title\">未观看</div><div class=\"d-status-sub\">还没有在 Trakt 上标记</div></div>';var __ta=wrap.querySelector('[data-trakt-slot=\"actions\"]');if(__ta){if(data.traktActionsHtml)__ta.outerHTML=data.traktActionsHtml;else __ta.removeAttribute('data-trakt-slot');}if(window.__scheduleEnrich)window.__scheduleEnrich();}).catch(function(){placeholders.forEach(function(el){if(el.dataset.deferSection==='ratings'){el.remove();return;}var parent=el.closest('.d-section')||el;parent.style.display='none';});var __tsx=wrap.querySelector('[data-trakt-slot=\"status\"]');if(__tsx){__tsx.innerHTML='<div class="d-status"><div class="d-status-icon">○</div><div class="d-status-body"><div class="d-status-title">未观看</div><div class="d-status-sub">还没有在 Trakt 上标记</div></div></div>';__tsx.removeAttribute('data-trakt-slot');}});};
 window.__detailDeferLoad=__detailDeferLoad;
 function __stopTrailers(){try{var root=document.getElementById('modal-body')||document.getElementById('modal')||document;var frames=root.querySelectorAll('.trailer-frame iframe, iframe[src*="youtube"]');frames.forEach(function(iframe){try{iframe.src='about:blank';}catch(e){}try{iframe.remove();}catch(e){}});var cards=root.querySelectorAll('.trailer-card.playing');cards.forEach(function(c){c.classList.remove('playing');var f=c.querySelector('.trailer-frame');if(f)f.innerHTML='';});var vids=root.querySelectorAll('video');vids.forEach(function(v){try{v.pause();v.removeAttribute('src');v.load();}catch(e){}});}catch(e){}}
 function closeDetail(push=true){const modal=document.getElementById('modal');if(!modal)return;__stopTrailers();modal.classList.remove('open');document.body.style.overflow='';if(push&&location.pathname.startsWith('/detail/')){try{history.replaceState(null,'','/');}catch(e){}}}window.closeDetail=closeDetail;window.__stopTrailers=__stopTrailers;
@@ -18830,9 +19211,16 @@ html .login-wrap .login-brand{color:#fff;}.btn-primary{background:var(--brand-gr
 .me-hub{padding:10px 0 22px;width:100%;}
 .me-stat-card{position:relative;overflow:hidden;border-radius:22px;padding:22px 24px;margin-bottom:26px;border:1px solid rgba(167,139,250,.35);background:linear-gradient(120deg,rgba(139,124,246,.26) 0%,rgba(167,139,250,.16) 45%,rgba(96,165,250,.14) 100%);box-shadow:var(--glass-shadow-sm);}
 .me-stat-card::before{content:"";position:absolute;right:-30px;top:-80px;width:240px;height:240px;border-radius:50%;background:radial-gradient(circle,rgba(196,181,253,.35),transparent 70%);pointer-events:none;}
-.me-settings-card{margin:22px 0 8px;padding:16px 16px 12px;border-radius:16px;border:1px solid rgba(167,139,250,.22);background:rgba(167,139,250,.06);}
+.me-settings-card{margin:22px 0 8px;padding:10px 14px;border-radius:16px;border:1px solid rgba(167,139,250,.22);background:rgba(167,139,250,.06);}
+.me-settings-toggle{display:flex;align-items:center;justify-content:space-between;gap:10px;width:100%;padding:4px 2px;border:0;background:transparent;color:inherit;font:inherit;cursor:pointer;text-align:left;-webkit-tap-highlight-color:transparent;}
+.me-settings-toggle-main{display:flex;align-items:center;gap:10px;min-width:0;}
 .me-settings-head{font-size:.9rem;font-weight:750;color:var(--text);line-height:1.25;}
-.me-settings-desc{font-size:.72rem;color:var(--text-dim);margin:4px 0 12px;line-height:1.35;}
+.me-settings-cur{font-size:.75rem;font-weight:650;color:var(--chip-accent,#a78bfa);background:rgba(167,139,250,.14);border:1px solid rgba(167,139,250,.28);padding:2px 8px;border-radius:999px;line-height:1.3;white-space:nowrap;}
+.me-settings-chev{flex:0 0 auto;opacity:.7;transition:transform .18s ease;color:var(--text-dim);}
+.me-settings-card:not(.is-collapsed) .me-settings-chev{transform:rotate(180deg);}
+.me-settings-body{padding:4px 2px 6px;}
+.me-settings-desc{font-size:.72rem;color:var(--text-dim);margin:2px 0 10px;line-height:1.35;}
+.me-settings-card.is-collapsed{padding:8px 14px;}
 .player-pref{display:flex;flex-direction:column;gap:8px;}
 .player-opt{appearance:none;-webkit-appearance:none;display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;margin:0;padding:13px 14px;border-radius:14px;border:1px solid rgba(255,255,255,.08);background:rgba(0,0,0,.18);color:var(--text);font-family:inherit;cursor:pointer;text-align:left;transition:border-color .15s,background .15s,box-shadow .15s;-webkit-tap-highlight-color:transparent;}
 .player-opt-main{display:flex;flex-direction:column;gap:3px;min-width:0;}
