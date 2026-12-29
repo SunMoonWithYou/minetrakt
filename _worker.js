@@ -1,4 +1,4 @@
-const APP_VERSION = "26.12.28.1.0";
+const APP_VERSION = "26.12.29.1.0";
 const APP_CSS_VERSION = APP_VERSION;
 const TRAKT_AUTH = "https://auth.trakt.tv";
 const TRAKT_API = "https://api.trakt.tv";
@@ -583,6 +583,49 @@ async function getAutoSyncPref(env, traktId, ctx) {
     return null;
   }
 }
+async function patchAutosyncRegistry(env, ctx, traktId, userKey, enabled) {
+  if (!env || !env.TMDB_CACHE || !traktId) return;
+  const id = String(traktId);
+  try {
+    const raw = await env.TMDB_CACHE.get(AUTOSYNC_REGISTRY_KEY, { type: "json" });
+    let users = [];
+    const v = raw && raw.data !== undefined ? raw.data : raw;
+    if (v && Array.isArray(v.users)) users = v.users.filter(Boolean);
+    users = users.filter((u) => u && String(u.traktId) !== id);
+    if (enabled) {
+      users.push({
+        enabled: true,
+        traktId: id,
+        userKey: String(userKey || id),
+        ts: Date.now(),
+      });
+    }
+    if (users.length > AUTOSYNC_MAX_USERS) users = users.slice(-AUTOSYNC_MAX_USERS);
+    if (!users.length) {
+      await env.TMDB_CACHE.delete(AUTOSYNC_REGISTRY_KEY).catch(() => {});
+      return;
+    }
+    await env.TMDB_CACHE.put(
+      AUTOSYNC_REGISTRY_KEY,
+      JSON.stringify({ data: { users }, _ts: Date.now() }),
+      { expirationTtl: AUTOSYNC_PREF_TTL },
+    );
+  } catch (e) {
+    kvMarkDown(e);
+  }
+}
+/** Auth gone: turn off autosync + drop shared token so cron stops hitting Trakt */
+async function disableAutosyncOnAuthLoss(env, ctx, traktId, userKey) {
+  if (!traktId || !env || !env.TMDB_CACHE) return;
+  try {
+    await setAutoSyncPref(env, ctx, traktId, userKey || traktId, false);
+  } catch {}
+  try {
+    await env.TMDB_CACHE.delete(TOKEN_SHARED_PREFIX + String(traktId)).catch(
+      () => {},
+    );
+  } catch {}
+}
 async function setAutoSyncPref(env, ctx, traktId, userKey, enabled) {
   if (!env || !env.TMDB_CACHE || !traktId) return false;
   const key = autosyncPrefKey(traktId);
@@ -590,6 +633,7 @@ async function setAutoSyncPref(env, ctx, traktId, userKey, enabled) {
     if (!enabled) {
       await env.TMDB_CACHE.delete(key);
       __kvMemStale.delete(key);
+      await patchAutosyncRegistry(env, ctx, traktId, userKey, false);
       return true;
     }
     const rec = {
@@ -602,6 +646,7 @@ async function setAutoSyncPref(env, ctx, traktId, userKey, enabled) {
       expirationTtl: AUTOSYNC_PREF_TTL,
     });
     kvRemember(key, { data: rec, _ts: Date.now() });
+    await patchAutosyncRegistry(env, ctx, traktId, userKey, true);
     return true;
   } catch (e) {
     kvMarkDown(e);
@@ -3046,6 +3091,97 @@ function unauthorizedJson() {
     headers: { "Set-Cookie": clearCookieHeader() },
   });
 }
+/** 401 + clear cookie + relogin flag for client redirect */
+function reloginResponse(message) {
+  const msg = message || "授权已失效，请重新登录";
+  return Response.json(
+    {
+      ok: false,
+      login: true,
+      relogin: true,
+      error: msg,
+      code: "unauthorized",
+    },
+    {
+      status: 401,
+      headers: {
+        "Content-Type": CT_JSON,
+        "Cache-Control": CC_NO_STORE,
+        "Set-Cookie": clearCookieHeader(),
+      },
+    },
+  );
+}
+/**
+ * After Trakt calls in a request: if access token was marked invalid (401),
+ * try refresh once; if still invalid, caller should logout.
+ */
+async function revalidateAuthOrLogout(auth, env, ctx) {
+  // Default: keep session. Only logout when oauth refresh confirms revoke.
+  if (!auth || !auth.access_token) return { ok: true, auth, headers: null };
+  try {
+    if (ctx && ctx.__authRevoked) return { ok: false, auth: null };
+  } catch {}
+  if (!tokenIsKnownBad(auth.access_token)) {
+    return { ok: true, auth, headers: makeTraktHeaders(env, auth) };
+  }
+  // Soft-bad (API 401 once): try refresh. Network/429 must NOT logout.
+  const next = await refreshIfNeeded(
+    { ...auth, expires_at: 0 },
+    env,
+    ctx,
+  ).catch(() => null);
+  if (!next || !next.access_token) {
+    return { ok: false, auth: null };
+  }
+  // Still the rejected token → treat as revoked
+  if (tokenIsKnownBad(next.access_token)) {
+    return { ok: false, auth: null };
+  }
+  return { ok: true, auth: next, headers: makeTraktHeaders(env, next) };
+}
+/** Lightweight auth probe on open (max once / 10 min). Only 401 → confirm revoke. */
+const AUTH_PROBE_GAP_MS = 10 * 60 * 1000;
+const __authProbeAt = new Map();
+async function probeTraktAuthAlive(auth, headers, env, ctx, userKey, opts) {
+  if (!auth || !auth.access_token || !headers) return { ok: true, auth, headers };
+  if (isTraktRateLimited(userKey)) return { ok: true, auth, headers };
+  const forceProbe = !!(opts && opts.force);
+  const pk = String(userKey || auth.trakt_id || auth.access_token.slice(0, 16));
+  const last = __authProbeAt.get(pk) || 0;
+  if (!forceProbe && Date.now() - last < AUTH_PROBE_GAP_MS) return { ok: true, auth, headers };
+  __authProbeAt.set(pk, Date.now());
+  if (__authProbeAt.size > 2000) {
+    const now = Date.now();
+    for (const [k, t] of __authProbeAt) {
+      if (now - t > AUTH_PROBE_GAP_MS * 2) __authProbeAt.delete(k);
+    }
+  }
+  let res;
+  try {
+    res = await traktFetch(`${TRAKT_API}/users/settings`, headers, {
+      retries: 0,
+      timeout: 4500,
+      userKey,
+    });
+  } catch {
+    return { ok: true, auth, headers };
+  }
+  // Alive
+  if (res && !res.__error && !res.__unauthorized) {
+    return { ok: true, auth, headers };
+  }
+  // Only care about explicit unauthorized
+  if (!(res && (res.__unauthorized || /HTTP\s*401/i.test(String(res.__error || ""))))) {
+    return { ok: true, auth, headers };
+  }
+  const check = await revalidateAuthOrLogout(auth, env, ctx);
+  if (!check.ok) return { ok: false, auth: null, headers: null };
+  if (check.auth && check.headers) {
+    return { ok: true, auth: check.auth, headers: check.headers };
+  }
+  return { ok: true, auth, headers };
+}
 function unauthorizedHtml() {
   return new Response(humanizeApiError("unauthorized"), {
     status: 401,
@@ -3697,7 +3833,14 @@ async function refreshIfNeeded(auth, env, ctx) {
   if (!knownBad && Number(auth.expires_at) - Date.now() > TOKEN_EARLY_REFRESH_MS)
     return auth;
   const shared = await readSharedToken(env, auth.trakt_id, ctx);
-  if (shared && Number(shared.expires_at) - Date.now() > 5 * 60_000) {
+  // Never revive a token Trakt already rejected (401). Shared KV often holds the same revoked pair.
+  if (
+    shared &&
+    shared.access_token &&
+    Number(shared.expires_at) - Date.now() > 5 * 60_000 &&
+    !tokenIsKnownBad(shared.access_token) &&
+    !(knownBad && shared.access_token === auth.access_token)
+  ) {
     __badTokens.delete(String(auth.access_token || "").slice(0, 24));
     return {
       ...auth,
@@ -3706,7 +3849,7 @@ async function refreshIfNeeded(auth, env, ctx) {
       expires_at: Number(shared.expires_at),
     };
   }
-  if (!auth.refresh_token) return auth;
+  if (!auth.refresh_token) return knownBad ? null : auth;
   const rk = String(auth.refresh_token).slice(0, 24);
   const inflight = __refreshInflight.get(rk);
   if (inflight) return await inflight.catch(() => auth);
@@ -3732,9 +3875,21 @@ async function refreshIfNeeded(auth, env, ctx) {
       return auth;
     }
     if (!res.ok) {
-      if (res.status >= 400 && res.status < 500) {
+      // Rate limit / server errors: keep session, do not force logout
+      if (res.status === 429 || res.status >= 500) return auth;
+      if (res.status === 400 || res.status === 401) {
+        let bodyText = "";
+        try {
+          bodyText = await res.text();
+        } catch {}
         const again = await readSharedToken(env, auth.trakt_id, ctx);
-        if (again && Number(again.expires_at) > Date.now() + 60_000) {
+        if (
+          again &&
+          again.access_token &&
+          again.access_token !== auth.access_token &&
+          !tokenIsKnownBad(again.access_token) &&
+          Number(again.expires_at) > Date.now() + 60_000
+        ) {
           __badTokens.delete(String(auth.access_token || "").slice(0, 24));
           return {
             ...auth,
@@ -3743,8 +3898,29 @@ async function refreshIfNeeded(auth, env, ctx) {
             expires_at: Number(again.expires_at),
           };
         }
+        // Only treat as revoked when oauth says so (or hard 401 on token endpoint)
+        const revoked =
+          res.status === 401 ||
+          /invalid_grant|invalid_token|revoked|unauthorized/i.test(
+            bodyText || "",
+          );
+        if (!revoked) return auth;
+        try {
+          if (auth.trakt_id && env && env.TMDB_CACHE) {
+            await env.TMDB_CACHE.delete(
+              TOKEN_SHARED_PREFIX + auth.trakt_id,
+            ).catch(() => {});
+          }
+        } catch {}
+        markTokenInvalid({
+          Authorization: "Bearer " + (auth.access_token || ""),
+        });
+        try {
+          if (ctx && typeof ctx === "object") ctx.__authRevoked = true;
+        } catch {}
         return null;
       }
+      // other 4xx: keep session
       return auth;
     }
     const data = await res.json().catch(() => null);
@@ -9884,23 +10060,39 @@ async function handleAutoSync(request, env, ctx) {
 async function handleHomeData(request, env, ctx) {
   const A = await authed(request, env, ctx, { strict: true });
   if (!A.ok) {
-    return Response.json(
-      { login: true },
-      {
-        status: 401,
-        headers: { "Set-Cookie": clearCookieHeader() },
-      },
-    );
+    return reloginResponse("登录已失效，请重新登录");
   }
-  const { auth, headers, needsCookieUpdate, userKey } = A;
+  let { auth, headers, needsCookieUpdate, userKey } = A;
+  const __finishHome = async (payload, status) => {
+    return authJson(auth, needsCookieUpdate, payload, status || 200);
+  };
+  // Open-home probe: detect revoked app without waiting for force-refresh
   const url = new URL(request.url);
+  const part = url.searchParams.get("part") || "all";
+  const force = url.searchParams.get("force") === "1";
+  try {
+    // force 刷新时跳过 10 分钟节流，立刻探测授权是否还在
+    const probed = await probeTraktAuthAlive(auth, headers, env, ctx, userKey, {
+      force,
+    });
+    if (!probed.ok) {
+      try {
+        const tid = (auth && auth.trakt_id) || userKey;
+        await disableAutosyncOnAuthLoss(env, ctx, tid, userKey);
+      } catch {}
+      return reloginResponse("Trakt 授权已取消或失效，请重新登录");
+    }
+    if (probed.auth && probed.auth.access_token !== auth.access_token) {
+      auth = probed.auth;
+      headers = probed.headers || makeTraktHeaders(env, auth);
+      needsCookieUpdate = true;
+    }
+  } catch {}
   const kvCoolingSec = await syncTraktCooldownFromKV(env, userKey, ctx);
   const rateLimitedNow = kvCoolingSec > 0 || isTraktRateLimited(userKey);
   const today = new Date(Date.now() + BJ_OFFSET_MS)
     .toISOString()
     .slice(0, 10);
-  const part = url.searchParams.get("part") || "all";
-  const force = url.searchParams.get("force") === "1";
   const liveSig = url.searchParams.get("live") === "1";
   const fetchJson = (u, retries = 1, timeout = 7000) =>
     traktFetch(u, headers, {
@@ -10530,6 +10722,11 @@ async function handleHomeData(request, env, ctx) {
       } else if (result.playbackSource === "cache") {
         const dbgPb = playbackSrc.debug || {};
         const pbErr = dbgPb.playbackError || dbgPb.paused || dbgPb.error || null;
+        const errStr = String(pbErr || "");
+        // Only flag hard auth loss on explicit HTTP 401 (not rate-limit / network)
+        if (/HTTP\s*401|__unauthorized/i.test(errStr)) {
+          result.__maybeAuth401 = true;
+        }
         result.refreshBlocked = "upstream";
         result.refreshHint = pbErr
           ? `Trakt /sync/playback 异常（${pbErr}），已回退到旧数据`
@@ -10820,6 +11017,31 @@ async function handleHomeData(request, env, ctx) {
   } else if (part === "calendar") {
     outHeaders.set("Cache-Control", "private, max-age=120, stale-while-revalidate=600");
   }
+  // Only force logout when we saw HTTP 401 and refresh confirms revoke.
+  // Ordinary Trakt errors / rate limits keep the session and may show cache.
+  try {
+    const saw401 = !!(result && result.__maybeAuth401);
+    const hardRevoked = !!(ctx && ctx.__authRevoked);
+    if (saw401 || hardRevoked || tokenIsKnownBad(auth && auth.access_token)) {
+      const check = await revalidateAuthOrLogout(auth, env, ctx);
+      if (!check.ok) {
+        try {
+          const tid = (auth && auth.trakt_id) || userKey;
+          await disableAutosyncOnAuthLoss(env, ctx, tid, userKey);
+        } catch {}
+        return reloginResponse("Trakt 授权已取消或失效，请重新登录");
+      }
+      if (check.auth && check.auth.access_token !== auth.access_token) {
+        auth = check.auth;
+        needsCookieUpdate = true;
+      }
+    }
+  } catch {}
+  if (needsCookieUpdate && auth) {
+    try {
+      outHeaders.append("Set-Cookie", buildCookie(auth, auth.trakt_id));
+    } catch {}
+  }
   return jsonResp(result, outHeaders);
 }
 async function refreshWatchDataForUser(env, ctx, rec) {
@@ -10831,9 +11053,15 @@ async function refreshWatchDataForUser(env, ctx, rec) {
     return { ok: false, reason: "cooling", cooling };
   }
   let auth = await readSharedToken(env, traktId, ctx);
-  if (!auth || !auth.access_token) return { ok: false, reason: "no-token" };
+  if (!auth || !auth.access_token) {
+    await disableAutosyncOnAuthLoss(env, ctx, traktId, userKey);
+    return { ok: false, reason: "no-token", disabledAutosync: true };
+  }
   auth = await refreshIfNeeded(auth, env, ctx);
-  if (!auth || !auth.access_token) return { ok: false, reason: "token-refresh-failed" };
+  if (!auth || !auth.access_token) {
+    await disableAutosyncOnAuthLoss(env, ctx, traktId, userKey);
+    return { ok: false, reason: "token-refresh-failed", disabledAutosync: true };
+  }
   if (auth.trakt_id == null) auth.trakt_id = traktId;
   const headers = makeTraktHeaders(env, auth);
   const fetchJson = (u, retries = 1, timeout = 8000) =>
@@ -10855,6 +11083,13 @@ async function refreshWatchDataForUser(env, ctx, rec) {
     const freshSig = await getUserActivitySig(headers, env, ctx, userKey, true).catch(
       () => null,
     );
+    if (
+      tokenIsKnownBad(auth.access_token) ||
+      (freshSig && (freshSig.__unauthorized || /HTTP\s*401/.test(String(freshSig.__error || ""))))
+    ) {
+      await disableAutosyncOnAuthLoss(env, ctx, traktId, userKey);
+      return { ok: false, reason: "unauthorized", disabledAutosync: true };
+    }
     if (freshSig && freshSig.sig && prevSig && freshSig.sig === prevSig) {
       return { ok: true, userKey, skipped: true, reason: "sig-unchanged" };
     }
@@ -15852,7 +16087,7 @@ function fetchPart(part,force,live){
       return Promise.resolve(__loadedParts[part]);
     }
   }
-  var __cacheMode=(force||live||part==='playback'||part==='history')?'no-store':'default';var p=__fetchWithTimeout('/api/home-data?part='+encodeURIComponent(part)+(force?'&force=1':'')+(live?'&live=1':''),{credentials:'same-origin',cache:__cacheMode},30000).then(function(r){if(r.status===401){return r.json().catch(function(){return{};}).then(function(d){var msg=(d&&d.error)||'登录已失效，请重新登录';try{sessionStorage.setItem('mt:relogin',msg);}catch(e){}if(window.__toast)window.__toast(msg,{type:'warn',duration:2200});setTimeout(function(){location.href='/login';},1000);return null;});}if(!r.ok)throw new Error('HTTP '+r.status);return r.json();}).then(function(d){if(!d)return null;if(d.login){location.href='/login';return null;}if(d&&!d.__error){__loadedParts[part]=d;__partDebounceAt[part]=Date.now();}return d;});
+  var __cacheMode=(force||live||part==='playback'||part==='history')?'no-store':'default';var p=__fetchWithTimeout('/api/home-data?part='+encodeURIComponent(part)+(force?'&force=1':'')+(live?'&live=1':''),{credentials:'same-origin',cache:__cacheMode},30000).then(function(r){if(r.status===401){return r.json().catch(function(){return{};}).then(function(d){var msg=(d&&d.error)||'登录已失效，请重新登录';try{sessionStorage.setItem('mt:relogin',msg);}catch(e){}if(window.__toast)window.__toast(msg,{type:'warn',duration:4200});setTimeout(function(){location.href='/login';},3200);return null;});}if(!r.ok)throw new Error('HTTP '+r.status);return r.json();}).then(function(d){if(!d)return null;if(d.login){location.href='/login';return null;}if(d&&!d.__error){__loadedParts[part]=d;__partDebounceAt[part]=Date.now();}return d;});
   if(!force&&!live){
     __partInflight[part]=p.finally(function(){try{delete __partInflight[part];}catch(e){}});
     return __partInflight[part];
@@ -16041,8 +16276,8 @@ async function __apiWrite(url,payload,opts){
     if(r.status===401){
       var msg401=(data&&(data.error||data.message))||'登录已失效，请重新登录';
       try{sessionStorage.setItem('mt:relogin',msg401);}catch(e){}
-      __toast(msg401,{type:'warn',duration:2200});
-      setTimeout(function(){location.href='/login';},900);
+      __toast(msg401,{type:'warn',duration:4200});
+      setTimeout(function(){location.href='/login';},3200);
       var e401=new Error(msg401);e401.relogin=1;throw e401;
     }
     var rawMsg=(data&&(data.error||data.message))||('HTTP '+r.status);
@@ -16261,7 +16496,7 @@ function __humanizeClientError(msg,cooling,source){msg=String(msg||'').trim();if
   if(__toastSeen[__k]&&Date.now()-__toastSeen[__k]<2500){return;}
   __toastSeen[__k]=Date.now();
   var t='error';if(msg.indexOf('429')>=0||msg.indexOf('限流')>=0||msg.indexOf('频繁')>=0||msg.indexOf('冷却')>=0)t='warn';if(msg.indexOf('网络')>=0||msg.indexOf('暂时不可用')>=0)t='warn';__toast((prefix?prefix+'：':'')+msg,{type:t,duration:t==='warn'?3600:2800});}window.__errToast=__errToast;
-async function __apiJson(r){var data=null;try{data=await r.json();}catch(e){data=null;}if(!r.ok){if(r.status===401&&data&&data.relogin){var msg=data.error||'登录已失效，请重新登录';try{sessionStorage.setItem('mt:relogin',msg);}catch(e){}__toast(msg,{type:'warn',duration:2200});setTimeout(function(){location.href='/login';},1000);var err=new Error(msg);err.relogin=true;throw err;}var msg2=(data&&data.error)||('HTTP '+r.status);var err2=new Error(__humanizeClientError(msg2,data&&data.cooling));if(data&&data.cooling!=null)err2.cooling=data.cooling;throw err2;}return data;}window.__apiJson=__apiJson;
+async function __apiJson(r){var data=null;try{data=await r.json();}catch(e){data=null;}if(!r.ok){if(r.status===401&&data&&data.relogin){var msg=data.error||'登录已失效，请重新登录';try{sessionStorage.setItem('mt:relogin',msg);}catch(e){}__toast(msg,{type:'warn',duration:4200});setTimeout(function(){location.href='/login';},3200);var err=new Error(msg);err.relogin=true;throw err;}var msg2=(data&&data.error)||('HTTP '+r.status);var err2=new Error(__humanizeClientError(msg2,data&&data.cooling));if(data&&data.cooling!=null)err2.cooling=data.cooling;throw err2;}return data;}window.__apiJson=__apiJson;
 function __confirm(opts){opts=opts||{};return new Promise(function(resolve){var modal=document.getElementById('confirm-modal');if(!modal){resolve(window.confirm(opts.message||opts.title||'确认操作'));return;}var iconEl=document.getElementById('confirm-icon'),titleEl=document.getElementById('confirm-title'),msgEl=document.getElementById('confirm-msg'),okBtn=document.getElementById('confirm-ok'),cancelBtn=document.getElementById('confirm-cancel'),backdrop=modal.querySelector('.confirm-backdrop');iconEl.className='confirm-icon'+(opts.tone?' '+opts.tone:'');iconEl.textContent=opts.icon||'?';titleEl.textContent=opts.title||'确认操作';msgEl.textContent=opts.message||'';msgEl.style.display=opts.message?'':'none';okBtn.textContent=opts.okText||'确定';cancelBtn.textContent=opts.cancelText||'取消';okBtn.className='confirm-btn confirm-ok'+(opts.tone==='danger'?' danger':'');var settled=false;function cleanup(){okBtn.removeEventListener('click',onOk);cancelBtn.removeEventListener('click',onCancel);backdrop.removeEventListener('click',onCancel);document.removeEventListener('keydown',onKey,true);modal.classList.remove('open');modal.style.display='none';}function finish(v){if(settled)return;settled=true;cleanup();resolve(v);}function onOk(){finish(true);}function onCancel(){finish(false);}function onKey(e){if(e.key==='Escape'){e.preventDefault();e.stopPropagation();finish(false);}}okBtn.addEventListener('click',onOk);cancelBtn.addEventListener('click',onCancel);backdrop.addEventListener('click',onCancel);document.addEventListener('keydown',onKey,true);modal.style.display='block';modal.classList.add('open');setTimeout(function(){try{okBtn.focus();}catch(err){}},40);});}window.__confirm=__confirm;
 var __traktChain=Promise.resolve(),__traktPending=0;
 function __enqueueTrakt(fn){
@@ -18175,7 +18410,7 @@ async function loadDoubanHomeTabs(){return window.__boardDouban.loadTabs();}
   window.__reloadDoubanSections=start;
 })();
 window.__detailHtmlCache=window.__detailHtmlCache||new Map();
-function __detailCacheKey(type,id){return '26.12.27.1.0:'+String(type)+'/'+String(id);}
+function __detailCacheKey(type,id){return '26.12.28.1.5:'+String(type)+'/'+String(id);}
 function __getDetailCached(type,id){try{var k=__detailCacheKey(type,id),v=window.__detailHtmlCache.get(k);if(v&&(Date.now()-v.t)<120000&&typeof v.h==='string'&&v.h)return v.h;window.__detailHtmlCache.delete(k);}catch(e){}return null;}
 function __putDetailCached(type,id,html){try{if(typeof html==='string'&&html)window.__detailHtmlCache.set(__detailCacheKey(type,id),{h:html,t:Date.now()});}catch(e){}}
 function __clearDetailCache(){try{window.__detailHtmlCache.clear();}catch(e){}}
